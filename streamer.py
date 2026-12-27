@@ -1575,6 +1575,25 @@ class SiloZoneWorker:
         cached = self.channel_cache.get(channel_id)
         if cached:
             return True, cached[0], cached[1]
+        if self._vercel_proxy_url and self._sync_secret:
+            proxy_res = self._call_vercel_proxy(
+                {
+                    "action": "channel_info",
+                    "channel_id": channel_id,
+                    "user_agent": USER_AGENT,
+                    "super_properties": self.super_props,
+                }
+            )
+            if proxy_res is not None:
+                p_code, p_data = proxy_res
+                if p_code == 200 and p_data.get("type") in (2, 13):
+                    gid = str(p_data.get("guild_id") or "")
+                    name = str(p_data.get("name") or "voice")
+                    if gid:
+                        self.channel_cache[channel_id] = (gid, name)
+                        return True, gid, name
+                if p_code in (401, 403, 404):
+                    return False, "", ""
         code, data = _discord_api_get(
             f"https://discord.com/api/v9/channels/{channel_id}",
             self.active_token,
@@ -1671,6 +1690,9 @@ class SiloZoneWorker:
         self.stream_key = ""
         self.stream_connected = False
         self.voice_connected = False
+        self.guild_id = ""
+        self.channel_id = ""
+        self.channel_name = ""
         self.channel_members.clear()
         self.stream_viewer_ids.clear()
 
@@ -1972,6 +1994,12 @@ class SiloZoneWorker:
         elif event_type == "GUILD_CREATE":
             self._ingest_guild_voice_states([d])
 
+        elif event_type in ("CHANNEL_CREATE", "CHANNEL_UPDATE"):
+            cid_str = str(d.get("id") or "")
+            gid_str = str(d.get("guild_id") or "")
+            if cid_str and gid_str and d.get("type") in (2, 13):
+                self.channel_cache[cid_str] = (gid_str, str(d.get("name") or "voice"))
+
         elif event_type == "VOICE_STATE_UPDATE":
             vs_uid = str(d.get("user_id") or "")
             vs_cid = str(d.get("channel_id") or "")
@@ -1987,6 +2015,16 @@ class SiloZoneWorker:
                     self.voice_session_id = str(d["session_id"])
                 if vs_cid and vs_cid == self.channel_id:
                     self._rejoining_voice = False
+                elif not vs_cid and not self._rejoining_voice and (self.voice_connected or self.stream_connected):
+                    self.logger.warn("voice", "Bi ngat khoi kenh thoai — tam dung tinh gio va cho watchdog vao lai")
+                    self.voice_connected = False
+                    self.stream_connected = False
+                    if self.stream_conn:
+                        self.stream_conn.close()
+                        self.stream_conn = None
+                    if self.voice_conn:
+                        self.voice_conn.close()
+                        self.voice_conn = None
             elif self.channel_id:
                 prev_count = self.get_viewer_count()
                 if vs_cid and vs_cid == self.channel_id:

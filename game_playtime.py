@@ -163,7 +163,7 @@ class GamePlaytimeEngine:
             if self.last_processed_claim_nonce is None:
                 # Khoi tao lan dau: khong tu ban lai lenh cu truoc khi khoi dong container
                 self.last_processed_claim_nonce = cfg.game_claim_nonce
-            if old is None or old.discord_token != cfg.discord_token:
+            if self._token_for_analytics != cfg.discord_token:
                 self._analytics_token = ""
                 self._analytics_fetched_at = 0.0
                 self._token_for_analytics = cfg.discord_token

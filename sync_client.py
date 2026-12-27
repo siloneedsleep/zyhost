@@ -53,7 +53,7 @@ class SiloConfig:
     presence_status: str = "online"
     presence_type: int = 0
     presence_name: str = "Moonys Hub"
-    presence_details: str = "Silo Zone Â· AutoBadge 24/7"
+    presence_details: str = "Silo Zone · AutoBadge 24/7"
     presence_state: str = "siloneedsleep.xyz/moonys"
     presence_large_image: str = ""
     presence_small_image: str = ""
@@ -123,7 +123,7 @@ class SiloSyncClient:
             return None
         if MongoClient is None:
             if not self._mongo_disabled_warned:
-                self.logger.warn("dong-bo", "Chua cai pymongo â€” chi dung API /api/silo-zone/sync")
+                self.logger.warn("dong-bo", "Chua cai pymongo - chi dung API /api/silo-zone/sync")
                 self._mongo_disabled_warned = True
             return None
         if self._db is None:
@@ -154,7 +154,12 @@ class SiloSyncClient:
                 return ""
         return env_fallback.strip()
 
-    def _parse_config_doc(self, raw: dict[str, Any] | None) -> SiloConfig:
+    def _parse_config_doc(
+        self,
+        raw: dict[str, Any] | None,
+        *,
+        is_owner: bool = False,
+    ) -> SiloConfig:
         doc = raw or {}
         raw_buttons = doc.get("presence_buttons")
         buttons: list[dict[str, str]] = []
@@ -182,7 +187,12 @@ class SiloSyncClient:
         except Exception:
             ver_val = 1
 
-        raw_cid = str(doc.get("channel_id", "") or os.getenv("STREAM_CHANNEL_ID", "")).strip()
+        fallback_cid = os.getenv("STREAM_CHANNEL_ID", "") if is_owner else ""
+        fallback_tok = os.getenv("DISCORD_TOKEN", "") if is_owner else ""
+        fallback_alt = os.getenv("ALT_DISCORD_TOKEN", "") if is_owner else ""
+        fallback_cf = os.getenv("CF_CLEARANCE_COOKIE", "") if is_owner else ""
+
+        raw_cid = str(doc.get("channel_id", "") or fallback_cid).strip()
         updated_raw = doc.get("updated_at")
         updated_str = (
             updated_raw.isoformat()
@@ -198,17 +208,17 @@ class SiloSyncClient:
             alt_viewer_enabled=bool(doc.get("alt_viewer_enabled", False)),
             discord_token=self._decrypt_optional(
                 doc.get("discord_token_enc"),
-                os.getenv("DISCORD_TOKEN", ""),
+                fallback_tok,
                 "discord_token_enc",
             ),
             alt_token=self._decrypt_optional(
                 doc.get("alt_token_enc"),
-                os.getenv("ALT_DISCORD_TOKEN", ""),
+                fallback_alt,
                 "alt_token_enc",
             ),
             cf_cookie=self._decrypt_optional(
                 doc.get("cf_cookie_enc"),
-                os.getenv("CF_CLEARANCE_COOKIE", ""),
+                fallback_cf,
                 "cf_cookie_enc",
             ),
             game_playtime_enabled=bool(doc.get("game_playtime_enabled", False)),
@@ -331,7 +341,7 @@ class SiloSyncClient:
                     )
                     total_hours = float((st_doc or {}).get("total_stream_hours", 0.0) or 0.0)
                     self._mongo_fail_count = 0
-                    return self._parse_config_doc(cfg_doc), round(total_hours, 3), "mongodb"
+                    return self._parse_config_doc(cfg_doc, is_owner=True), round(total_hours, 3), "mongodb"
             except Exception as exc:
                 self._mongo_fail_count += 1
                 now_t = time.time()
@@ -390,7 +400,7 @@ class SiloSyncClient:
                 cfg_obj = data.get("config") if isinstance(data, dict) else None
                 total_h = data.get("total_stream_hours") if isinstance(data, dict) else None
                 return (
-                    self._parse_config_doc(cfg_obj),
+                    self._parse_config_doc(cfg_obj, is_owner=True),
                     float(total_h) if isinstance(total_h, (int, float)) else None,
                     "api",
                 )
@@ -538,7 +548,9 @@ class SiloSyncClient:
                         cdoc = configs.find_one({"_id": uid})
                         if cdoc is None and uid == SILO_DEFAULT_OWNER_ID:
                             cdoc = configs.find_one({"_id": SILO_DEFAULT_DOC_ID})
-                        parsed = self._parse_config_doc(cdoc)
+                        parsed = self._parse_config_doc(
+                            cdoc, is_owner=(uid == SILO_DEFAULT_OWNER_ID)
+                        )
                         parsed.user_id = uid
                         cfg_map[uid] = parsed
                         stdoc = statuses.find_one({"_id": uid}, {"total_stream_hours": 1})
@@ -578,9 +590,13 @@ class SiloSyncClient:
             hours_map = {}
             if isinstance(raw_configs, dict):
                 for uid, cobj in raw_configs.items():
-                    parsed = self._parse_config_doc(cobj if isinstance(cobj, dict) else None)
-                    parsed.user_id = str(uid)
-                    cfg_map[str(uid)] = parsed
+                    uid_str = str(uid)
+                    parsed = self._parse_config_doc(
+                        cobj if isinstance(cobj, dict) else None,
+                        is_owner=(uid_str == SILO_DEFAULT_OWNER_ID),
+                    )
+                    parsed.user_id = uid_str
+                    cfg_map[uid_str] = parsed
                 if isinstance(raw_hours, dict):
                     for uid, hval in raw_hours.items():
                         if isinstance(hval, (int, float)):
@@ -588,7 +604,7 @@ class SiloSyncClient:
                 return cfg_map, hours_map, "api"
             single_cfg = data.get("config")
             if isinstance(single_cfg, dict):
-                parsed = self._parse_config_doc(single_cfg)
+                parsed = self._parse_config_doc(single_cfg, is_owner=True)
                 parsed.user_id = SILO_DEFAULT_OWNER_ID
                 cfg_map[SILO_DEFAULT_OWNER_ID] = parsed
                 total_h = data.get("total_stream_hours")

@@ -130,13 +130,14 @@ def main() -> int:
                         key=lambda u: (0 if u == SILO_DEFAULT_OWNER_ID else 1, u),
                     )
                     stream_slots_used = 0
+                    cleared_payloads: dict[str, dict[str, Any]] = {}
 
                     for uid in ordered_uids:
                         cfg = cfg_map[uid]
                         has_any_work = bool(cfg.discord_token)
                         if not has_any_work:
                             if uid in slots:
-                                _stop_slot(uid, "chua cau hinh token")
+                                cleared_payloads[uid] = _stop_slot(uid, "chua cau hinh token")
                             continue
 
                         stream_allowed = True
@@ -182,6 +183,12 @@ def main() -> int:
                             slot.last_stream_allowed = stream_allowed
                             slot.worker.apply_config(effective_cfg)
                             slot.game_engine.apply_config(effective_cfg)
+
+                    if cleared_payloads:
+                        try:
+                            sync_client.sync_heartbeat_multi(cleared_payloads)
+                        except Exception:
+                            pass
                 elif not first_sync_done:
                     logger.warn("dong-bo", "Chua nhan duoc cau hinh tu Web Moonys — se thu lai...")
                     first_sync_done = True
