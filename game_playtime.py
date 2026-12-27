@@ -85,8 +85,9 @@ def _parse_catalog(raw_json: str) -> list[DetectableTitle]:
 class GamePlaytimeEngine:
     """Chay ngam song song trong zyhost: ho tro ca tu dong 24/7 lan gui nhanh 1-click tu web."""
 
-    def __init__(self, logger: ConsoleLogger) -> None:
+    def __init__(self, logger: ConsoleLogger, user_id: str = "") -> None:
         self.logger = logger
+        self.user_id = str(user_id or "").strip()
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -235,7 +236,10 @@ class GamePlaytimeEngine:
     def _call_science_proxy(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
         if not self._science_proxy_url or not self._sync_secret:
             return None
-        body = json.dumps(payload).encode("utf-8")
+        req_payload = dict(payload)
+        if self.user_id and "user_id" not in req_payload:
+            req_payload["user_id"] = self.user_id
+        body = json.dumps(req_payload).encode("utf-8")
         target_url = self._science_proxy_url
         headers = {
             "Content-Type": "application/json",

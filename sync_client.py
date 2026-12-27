@@ -26,11 +26,14 @@ except Exception:
 
 SILO_CONFIG_COLLECTION = "silo_zone_config"
 SILO_STATUS_COLLECTION = "silo_zone_status"
+SILO_SUB_COLLECTION = "silo_zone_subscriptions"
 SILO_DEFAULT_DOC_ID = "default"
+SILO_DEFAULT_OWNER_ID = os.getenv("SILO_OWNER_USER_ID", "914831312295165982").strip() or "914831312295165982"
 
 
 @dataclass
 class SiloConfig:
+    user_id: str = ""
     config_version: int = 0
     channel_id: str = ""
     auto_stream: bool = True
@@ -188,6 +191,7 @@ class SiloSyncClient:
         )
 
         return SiloConfig(
+            user_id=str(doc.get("id") or doc.get("_id") or ""),
             config_version=ver_val,
             channel_id=_extract_snowflake(raw_cid),
             auto_stream=bool(doc.get("auto_stream", True)),
@@ -396,6 +400,203 @@ class SiloSyncClient:
                 self.logger.warn("dong-bo", f"Loi goi API /api/silo-zone/sync: {exc}")
 
         return None, None, "none"
+
+    def _post_sync_api(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        if not (self.sync_url and self.sync_secret):
+            return None
+        try:
+            body = json.dumps(payload).encode("utf-8")
+            target_url = self.sync_url
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.sync_secret}",
+                "User-Agent": "SiloZone-zyhost/1.0",
+            }
+            for _ in range(4):
+                req = urllib.request.Request(
+                    target_url,
+                    method="POST",
+                    data=body,
+                    headers=headers,
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        parsed = json.loads(resp.read().decode("utf-8"))
+                    return parsed if isinstance(parsed, dict) else None
+                except urllib.error.HTTPError as exc:
+                    if exc.code in (301, 302, 307, 308):
+                        loc = exc.headers.get("Location") if exc.headers else None
+                        if loc:
+                            next_url = urllib.parse.urljoin(target_url, loc)
+                            if exc.code in (301, 308):
+                                self.sync_url = next_url
+                            target_url = next_url
+                            continue
+                    raise
+        except urllib.error.HTTPError as exc:
+            self.logger.warn("dong-bo", f"API /api/silo-zone/sync tra HTTP {exc.code}")
+        except Exception as exc:
+            self.logger.warn("dong-bo", f"Loi goi API /api/silo-zone/sync: {exc}")
+        return None
+
+    def sync_heartbeat_multi(
+        self,
+        workers_payload: dict[str, dict[str, Any]],
+    ) -> tuple[dict[str, SiloConfig] | None, dict[str, float], str]:
+        """Dong bo multi-tenant cho toan bo user con han (+ Owner)."""
+        safe_workers: dict[str, dict[str, Any]] = {}
+        for uid, pl in workers_payload.items():
+            copied = dict(pl)
+            if copied.get("last_error"):
+                copied["last_error"] = redact_secret(str(copied["last_error"]))
+            safe_workers[uid] = copied
+
+        api_ok = bool(self.sync_url and self.sync_secret)
+        mongo_on = bool(self.mongo_uri and MongoClient is not None)
+        if mongo_on and api_ok and time.time() < self._mongo_skip_until:
+            mongo_on = False
+
+        if mongo_on:
+            try:
+                db = self._get_db()
+                if db is not None:
+                    now = datetime.now(timezone.utc)
+                    statuses = db[SILO_STATUS_COLLECTION]
+                    configs = db[SILO_CONFIG_COLLECTION]
+                    subs = db[SILO_SUB_COLLECTION]
+
+                    for uid, safe_payload in safe_workers.items():
+                        delta_sec = float(safe_payload.get("delta_counted_seconds") or 0.0)
+                        delta_hours = (delta_sec / 3600.0) if (0.0 < delta_sec <= 3600.0) else 0.0
+                        delta_game_hours = float(safe_payload.get("delta_game_hours") or 0.0)
+                        if not (0.0 < delta_game_hours <= 5000.0):
+                            delta_game_hours = 0.0
+                        delta_games = int(safe_payload.get("delta_games_claimed") or 0)
+                        if not (0 < delta_games <= 500):
+                            delta_games = 0
+
+                        set_fields: dict[str, Any] = {
+                            "id": uid,
+                            "is_online": bool(safe_payload.get("is_online", True)),
+                            "stream_active": bool(safe_payload.get("stream_active", False)),
+                            "viewers": max(0, int(safe_payload.get("viewers", 0) or 0)),
+                            "counted_session_seconds": max(
+                                0, int(safe_payload.get("counted_session_seconds", 0) or 0)
+                            ),
+                            "alt_viewer_online": False,
+                            "game_active": bool(safe_payload.get("game_active", False)),
+                            "current_presence": safe_payload.get("current_presence"),
+                            "last_error": safe_payload.get("last_error"),
+                            "last_game_error": safe_payload.get("last_game_error"),
+                            "last_heartbeat_at": now,
+                        }
+                        if safe_payload.get("last_game_name"):
+                            set_fields["last_game_name"] = str(safe_payload["last_game_name"])[:128]
+                        if isinstance(safe_payload.get("profile_badges"), list) and safe_payload["profile_badges"]:
+                            set_fields["profile_badges"] = safe_payload["profile_badges"][:30]
+                        if safe_payload.get("last_game_sync_at"):
+                            try:
+                                set_fields["last_game_sync_at"] = datetime.fromisoformat(
+                                    str(safe_payload["last_game_sync_at"]).replace("Z", "+00:00")
+                                )
+                            except Exception:
+                                pass
+                        if safe_payload.get("last_processed_claim_nonce") is not None:
+                            set_fields["last_processed_claim_nonce"] = int(
+                                safe_payload["last_processed_claim_nonce"]
+                            )
+
+                        existing = statuses.find_one({"_id": uid}, {"total_stream_hours": 1})
+                        if existing is not None:
+                            inc_fields: dict[str, Any] = {}
+                            if delta_hours > 0:
+                                inc_fields["total_stream_hours"] = delta_hours
+                            if delta_game_hours > 0:
+                                inc_fields["total_game_hours"] = delta_game_hours
+                            if delta_games > 0:
+                                inc_fields["total_games_claimed"] = delta_games
+                            update_op: dict[str, Any] = {"$set": set_fields}
+                            if inc_fields:
+                                update_op["$inc"] = inc_fields
+                            statuses.update_one({"_id": uid}, update_op)
+                        else:
+                            set_fields["total_stream_hours"] = delta_hours
+                            set_fields["total_game_hours"] = delta_game_hours
+                            set_fields["total_games_claimed"] = delta_games
+                            statuses.update_one({"_id": uid}, {"$set": set_fields}, upsert=True)
+
+                    active_ids: set[str] = {SILO_DEFAULT_OWNER_ID}
+                    for sdoc in subs.find({"expires_at": {"$gt": now}}, {"_id": 1, "user_id": 1}):
+                        suid = str(sdoc.get("user_id") or sdoc.get("_id") or "").strip()
+                        if suid.isdigit():
+                            active_ids.add(suid)
+
+                    active_list = sorted(active_ids)
+                    cfg_map: dict[str, SiloConfig] = {}
+                    hours_map: dict[str, float] = {}
+                    for uid in active_list:
+                        cdoc = configs.find_one({"_id": uid})
+                        if cdoc is None and uid == SILO_DEFAULT_OWNER_ID:
+                            cdoc = configs.find_one({"_id": SILO_DEFAULT_DOC_ID})
+                        parsed = self._parse_config_doc(cdoc)
+                        parsed.user_id = uid
+                        cfg_map[uid] = parsed
+                        stdoc = statuses.find_one({"_id": uid}, {"total_stream_hours": 1})
+                        hours_map[uid] = round(
+                            float((stdoc or {}).get("total_stream_hours", 0.0) or 0.0), 3
+                        )
+                    self._mongo_fail_count = 0
+                    return cfg_map, hours_map, "mongodb"
+            except Exception as exc:
+                self._mongo_fail_count += 1
+                now_t = time.time()
+                if now_t - self._mongo_warned_at > 120:
+                    self._mongo_warned_at = now_t
+                    short = redact_secret(str(exc), (self.mongo_uri,)).split(", Timeout")[0][:160]
+                    hint = (
+                        "chuyen sang API, thu lai MongoDB sau 5 phut"
+                        if api_ok
+                        else "them IP host vao Atlas Network Access (0.0.0.0/0) hoac dat MOONYS_SYNC_URL + SILO_SYNC_SECRET"
+                    )
+                    self.logger.warn("dong-bo", f"MongoDB loi ({short}) - {hint}")
+                if api_ok and self._mongo_fail_count >= 2:
+                    self._mongo_skip_until = now_t + 300
+                    self._mongo_fail_count = 0
+                try:
+                    if self._client is not None:
+                        self._client.close()
+                except Exception:
+                    pass
+                self._client = None
+                self._db = None
+
+        data = self._post_sync_api({"workers": safe_workers})
+        if data is not None:
+            raw_configs = data.get("configs")
+            raw_hours = data.get("total_stream_hours_map")
+            cfg_map = {}
+            hours_map = {}
+            if isinstance(raw_configs, dict):
+                for uid, cobj in raw_configs.items():
+                    parsed = self._parse_config_doc(cobj if isinstance(cobj, dict) else None)
+                    parsed.user_id = str(uid)
+                    cfg_map[str(uid)] = parsed
+                if isinstance(raw_hours, dict):
+                    for uid, hval in raw_hours.items():
+                        if isinstance(hval, (int, float)):
+                            hours_map[str(uid)] = round(float(hval), 3)
+                return cfg_map, hours_map, "api"
+            single_cfg = data.get("config")
+            if isinstance(single_cfg, dict):
+                parsed = self._parse_config_doc(single_cfg)
+                parsed.user_id = SILO_DEFAULT_OWNER_ID
+                cfg_map[SILO_DEFAULT_OWNER_ID] = parsed
+                total_h = data.get("total_stream_hours")
+                if isinstance(total_h, (int, float)):
+                    hours_map[SILO_DEFAULT_OWNER_ID] = round(float(total_h), 3)
+                return cfg_map, hours_map, "api"
+
+        return None, {}, "none"
 
     def close(self) -> None:
         if self._client is not None:
