@@ -1,0 +1,6 @@
+cryptography>=42.0.0
+dave.py>=1.1.0
+imageio-ffmpeg>=0.5.1
+pymongo[srv]>=4.6.0
+certifi>=2024.2.2
+python-dotenv>=1.0.1

@@ -1,0 +1,309 @@
+"""Dong bo cau hinh & trang thai Silo Zone qua MongoDB chung va/hoac API Moonys."""
+from __future__ import annotations
+
+import json
+import os
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+from crypto_utils import decrypt_silo_secret, redact_secret
+from logger import ConsoleLogger
+
+try:
+    import certifi
+except Exception:
+    certifi = None
+
+try:
+    from pymongo import MongoClient
+except Exception:
+    MongoClient = None
+
+SILO_CONFIG_COLLECTION = "silo_zone_config"
+SILO_STATUS_COLLECTION = "silo_zone_status"
+SILO_DEFAULT_DOC_ID = "default"
+
+
+@dataclass
+class SiloConfig:
+    config_version: int = 0
+    channel_id: str = ""
+    auto_stream: bool = True
+    alt_viewer_enabled: bool = False
+    discord_token: str = ""
+    alt_token: str = ""
+    cf_cookie: str = ""
+    presence_enabled: bool = True
+    presence_status: str = "online"
+    presence_type: int = 0
+    presence_name: str = "Moonys Hub"
+    presence_details: str = "Silo Zone · AutoBadge 24/7"
+    presence_state: str = "siloneedsleep.xyz/moonys"
+    presence_large_image: str = ""
+    presence_small_image: str = ""
+    presence_application_id: str = ""
+    presence_stream_url: str = ""
+    presence_buttons: list[dict[str, str]] = field(default_factory=list)
+    updated_at: str = ""
+
+    def presence_signature(self) -> tuple[Any, ...]:
+        btns = tuple(
+            (str(b.get("label", "")).strip(), str(b.get("url", "")).strip())
+            for b in self.presence_buttons[:2]
+        )
+        return (
+            self.presence_enabled,
+            self.presence_status,
+            self.presence_type,
+            self.presence_name,
+            self.presence_details,
+            self.presence_state,
+            self.presence_large_image,
+            self.presence_small_image,
+            self.presence_application_id,
+            self.presence_stream_url,
+            btns,
+        )
+
+
+def _extract_snowflake(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    import re
+
+    m = re.search(r"channels/(?:\d+|@me)/(\d{17,20})", val)
+    if m:
+        return m.group(1)
+    all_ids = re.findall(r"\d{17,20}", val)
+    return all_ids[-1] if all_ids else val
+
+
+class SiloSyncClient:
+    """Uu tien MongoDB truc tiep (MONGO_URI); tu dong fallback sang API /api/silo-zone/sync."""
+
+    def __init__(self, logger: ConsoleLogger) -> None:
+        self.logger = logger
+        self.mongo_uri = os.getenv("MONGO_URI", "").strip()
+        self.mongo_db_name = (
+            os.getenv("MONGO_DB_NAME", "").strip()
+            or os.getenv("MONGO_DATABASE", "").strip()
+            or "moonys"
+        )
+        self.sync_url = os.getenv("MOONYS_SYNC_URL", "").strip()
+        self.sync_secret = os.getenv("SILO_SYNC_SECRET", "").strip()
+        self.encryption_key = os.getenv("SILO_ENCRYPTION_KEY", "").strip()
+
+        self._client: Any = None
+        self._db: Any = None
+        self._mongo_disabled_warned = False
+        self._last_decrypt_error = ""
+
+    def _get_db(self) -> Any:
+        if not self.mongo_uri:
+            return None
+        if MongoClient is None:
+            if not self._mongo_disabled_warned:
+                self.logger.warn("dong-bo", "Chua cai pymongo — chi dung API /api/silo-zone/sync")
+                self._mongo_disabled_warned = True
+            return None
+        if self._db is None:
+            kwargs: dict[str, Any] = {
+                "maxPoolSize": 2,
+                "minPoolSize": 0,
+                "serverSelectionTimeoutMS": 8000,
+                "connectTimeoutMS": 8000,
+                "socketTimeoutMS": 15000,
+                "retryWrites": True,
+                "appName": "silo-zone-zyhost",
+            }
+            if certifi is not None and ("mongodb+srv://" in self.mongo_uri or "tls=true" in self.mongo_uri.lower()):
+                kwargs["tlsCAFile"] = certifi.where()
+            self._client = MongoClient(self.mongo_uri, **kwargs)
+            self._db = self._client[self.mongo_db_name]
+        return self._db
+
+    def _decrypt_optional(self, enc_val: Any, env_fallback: str, field_name: str) -> str:
+        if isinstance(enc_val, str) and enc_val.strip():
+            try:
+                return decrypt_silo_secret(enc_val.strip(), self.encryption_key)
+            except Exception as exc:
+                msg = f"Loi giai ma {field_name}: kiem tra SILO_ENCRYPTION_KEY ({exc})"
+                if msg != self._last_decrypt_error:
+                    self._last_decrypt_error = msg
+                    self.logger.err("bao-mat", msg)
+                return ""
+        return env_fallback.strip()
+
+    def _parse_config_doc(self, raw: dict[str, Any] | None) -> SiloConfig:
+        doc = raw or {}
+        raw_buttons = doc.get("presence_buttons")
+        buttons: list[dict[str, str]] = []
+        if isinstance(raw_buttons, list):
+            for item in raw_buttons[:2]:
+                if isinstance(item, dict):
+                    lbl = str(item.get("label", "")).strip()[:32]
+                    url = str(item.get("url", "")).strip()[:512]
+                    if lbl and url.startswith(("https://", "http://")):
+                        buttons.append({"label": lbl, "url": url})
+
+        status_val = str(doc.get("presence_status", "online")).strip().lower()
+        if status_val not in ("online", "idle", "dnd", "invisible"):
+            status_val = "online"
+
+        try:
+            type_val = int(doc.get("presence_type", 0))
+        except Exception:
+            type_val = 0
+        if type_val not in (0, 1, 2, 3, 4, 5):
+            type_val = 0
+
+        try:
+            ver_val = max(1, int(doc.get("config_version", 1)))
+        except Exception:
+            ver_val = 1
+
+        raw_cid = str(doc.get("channel_id", "") or os.getenv("STREAM_CHANNEL_ID", "")).strip()
+        updated_raw = doc.get("updated_at")
+        updated_str = (
+            updated_raw.isoformat()
+            if isinstance(updated_raw, datetime)
+            else str(updated_raw or "")
+        )
+
+        return SiloConfig(
+            config_version=ver_val,
+            channel_id=_extract_snowflake(raw_cid),
+            auto_stream=bool(doc.get("auto_stream", True)),
+            alt_viewer_enabled=bool(doc.get("alt_viewer_enabled", False)),
+            discord_token=self._decrypt_optional(
+                doc.get("discord_token_enc"),
+                os.getenv("DISCORD_TOKEN", ""),
+                "discord_token_enc",
+            ),
+            alt_token=self._decrypt_optional(
+                doc.get("alt_token_enc"),
+                os.getenv("ALT_DISCORD_TOKEN", ""),
+                "alt_token_enc",
+            ),
+            cf_cookie=self._decrypt_optional(
+                doc.get("cf_cookie_enc"),
+                os.getenv("CF_CLEARANCE_COOKIE", ""),
+                "cf_cookie_enc",
+            ),
+            presence_enabled=bool(doc.get("presence_enabled", True)),
+            presence_status=status_val,
+            presence_type=type_val,
+            presence_name=str(doc.get("presence_name", "Moonys Hub") or "")[:128],
+            presence_details=str(doc.get("presence_details", "") or "")[:128],
+            presence_state=str(doc.get("presence_state", "") or "")[:128],
+            presence_large_image=str(doc.get("presence_large_image", "") or "")[:512],
+            presence_small_image=str(doc.get("presence_small_image", "") or "")[:512],
+            presence_application_id=str(doc.get("presence_application_id", "") or "")[:32],
+            presence_stream_url=str(doc.get("presence_stream_url", "") or "")[:256],
+            presence_buttons=buttons,
+            updated_at=updated_str,
+        )
+
+    def sync_heartbeat(self, payload: dict[str, Any]) -> tuple[SiloConfig | None, float | None, str]:
+        """Gui heartbeat + nhan config moi nhat. Tra ve (config, total_stream_hours, mode)."""
+        safe_payload = dict(payload)
+        if safe_payload.get("last_error"):
+            safe_payload["last_error"] = redact_secret(str(safe_payload["last_error"]))
+
+        # Uu tien MongoDB truc tiep
+        if self.mongo_uri and MongoClient is not None:
+            try:
+                db = self._get_db()
+                if db is not None:
+                    now = datetime.now(timezone.utc)
+                    statuses = db[SILO_STATUS_COLLECTION]
+                    configs = db[SILO_CONFIG_COLLECTION]
+
+                    delta_sec = float(safe_payload.get("delta_counted_seconds") or 0.0)
+                    delta_hours = (delta_sec / 3600.0) if (0.0 < delta_sec <= 3600.0) else 0.0
+
+                    set_fields: dict[str, Any] = {
+                        "id": SILO_DEFAULT_DOC_ID,
+                        "is_online": bool(safe_payload.get("is_online", True)),
+                        "stream_active": bool(safe_payload.get("stream_active", False)),
+                        "viewers": max(0, int(safe_payload.get("viewers", 0) or 0)),
+                        "counted_session_seconds": max(
+                            0, int(safe_payload.get("counted_session_seconds", 0) or 0)
+                        ),
+                        "alt_viewer_online": bool(safe_payload.get("alt_viewer_online", False)),
+                        "current_presence": safe_payload.get("current_presence"),
+                        "last_error": safe_payload.get("last_error"),
+                        "last_heartbeat_at": now,
+                    }
+
+                    existing = statuses.find_one(
+                        {"_id": SILO_DEFAULT_DOC_ID}, {"total_stream_hours": 1}
+                    )
+                    if existing is not None:
+                        update_op: dict[str, Any] = {"$set": set_fields}
+                        if delta_hours > 0:
+                            update_op["$inc"] = {"total_stream_hours": delta_hours}
+                        statuses.update_one({"_id": SILO_DEFAULT_DOC_ID}, update_op)
+                    else:
+                        set_fields["total_stream_hours"] = delta_hours
+                        statuses.update_one(
+                            {"_id": SILO_DEFAULT_DOC_ID},
+                            {"$set": set_fields},
+                            upsert=True,
+                        )
+
+                    cfg_doc = configs.find_one({"_id": SILO_DEFAULT_DOC_ID})
+                    st_doc = statuses.find_one(
+                        {"_id": SILO_DEFAULT_DOC_ID}, {"total_stream_hours": 1}
+                    )
+                    total_hours = float((st_doc or {}).get("total_stream_hours", 0.0) or 0.0)
+                    return self._parse_config_doc(cfg_doc), round(total_hours, 3), "mongodb"
+            except Exception as exc:
+                self.logger.warn(
+                    "dong-bo",
+                    f"Khong the dong bo MongoDB ({redact_secret(str(exc), (self.mongo_uri,))}), thu API...",
+                )
+                self._db = None
+
+        # Fallback: HTTP POST /api/silo-zone/sync
+        if self.sync_url and self.sync_secret:
+            try:
+                body = json.dumps(safe_payload).encode("utf-8")
+                req = urllib.request.Request(
+                    self.sync_url,
+                    method="POST",
+                    data=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {self.sync_secret}",
+                        "User-Agent": "SiloZone-zyhost/1.0",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                cfg_obj = data.get("config") if isinstance(data, dict) else None
+                total_h = data.get("total_stream_hours") if isinstance(data, dict) else None
+                return (
+                    self._parse_config_doc(cfg_obj),
+                    float(total_h) if isinstance(total_h, (int, float)) else None,
+                    "api",
+                )
+            except urllib.error.HTTPError as exc:
+                self.logger.warn("dong-bo", f"API /api/silo-zone/sync tra HTTP {exc.code}")
+            except Exception as exc:
+                self.logger.warn("dong-bo", f"Loi goi API /api/silo-zone/sync: {exc}")
+
+        return None, None, "none"
+
+    def close(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+            self._client = None
+            self._db = None
