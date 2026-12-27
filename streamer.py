@@ -1187,197 +1187,6 @@ class VoiceConnection:
             self.ws.close()
 
 
-class ViewerEngine:
-    """Acc phu chi ket noi Gateway va ngoi yen trong kenh thoai (khong gui Op 20 / khong mo Voice RTC)."""
-
-    def __init__(self, token: str, logger: ConsoleLogger) -> None:
-        self.token = token.strip()
-        self.logger = logger
-        self.super_props, self.props_dict = build_super_props()
-        self.ws: MiniWebSocket | None = None
-        self.running = False
-        self.connected = False
-        self.in_vc = False
-        self.guild_id = ""
-        self.channel_id = ""
-        self.user_id = _user_id_from_token(self.token)
-        self.username = ""
-        self.gateway_session_id = ""
-        self.heartbeat_interval = 41.25
-        self.sequence: int | None = None
-        self._stop_event = threading.Event()
-
-    def start(self, guild_id: str, channel_id: str) -> None:
-        self.guild_id = guild_id
-        self.channel_id = channel_id
-        self.running = True
-        self._stop_event.clear()
-        threading.Thread(target=self._run, daemon=True).start()
-
-    def _sleep(self, seconds: float) -> None:
-        self._stop_event.wait(timeout=max(0.0, seconds))
-
-    def _send_identify(self) -> None:
-        if not self.ws or self.ws.closed:
-            return
-        self.ws.send(
-            json.dumps(
-                {
-                    "op": 2,
-                    "d": {
-                        "token": self.token,
-                        "capabilities": 16381,
-                        "properties": self.props_dict,
-                        "presence": {"status": "online", "since": 0, "activities": [], "afk": False},
-                    },
-                }
-            )
-        )
-
-    def _join_vc(self) -> None:
-        if not self.ws or self.ws.closed or not self.connected or not self.guild_id or not self.channel_id:
-            return
-        try:
-            self.ws.send(
-                json.dumps(
-                    {
-                        "op": 4,
-                        "d": {
-                            "guild_id": self.guild_id,
-                            "channel_id": self.channel_id,
-                            "self_mute": True,
-                            "self_deaf": True,
-                            "self_video": False,
-                        },
-                    }
-                )
-            )
-            self.in_vc = True
-            self.logger.ok("acc-phu", f"Da vao phong thoai #{self.channel_id} ({self.username or 'alt'})")
-        except Exception:
-            pass
-
-    def _run(self) -> None:
-        self._sleep(random.uniform(2.5, 4.5))
-        backoff = 15.0
-
-        while self.running and not self._stop_event.is_set():
-            try:
-                self.ws = MiniWebSocket(GATEWAY_URL, path="/?v=9&encoding=json")
-                self.ws.connect()
-                last_hb = time.time()
-                backoff = 15.0
-                while self.running and not self._stop_event.is_set() and self.ws and not self.ws.closed:
-                    now = time.time()
-                    if now - last_hb > self.heartbeat_interval:
-                        self.ws.send(json.dumps({"op": 1, "d": self.sequence}))
-                        last_hb = now
-                    msg = self.ws.recv(timeout=1.0)
-                    if not msg:
-                        continue
-                    if msg.get("op") == "close":
-                        code = msg.get("code")
-                        reason = msg.get("reason", "")
-                        self.logger.warn("acc-phu", f"Gateway dong ket noi (ma {code}: {reason})")
-                        if code in (4003, 4004, 4010, 4011, 4012, 4013, 4014):
-                            self.logger.err(
-                                "acc-phu",
-                                f"Token acc phu bi tu choi/thu hoi (ma {code}) — dung acc phu, hay cap nhat Alt Token moi tren /moonys/silo-zone",
-                            )
-                            self.running = False
-                        break
-
-                    op, s, t, d = msg.get("op"), msg.get("s"), msg.get("t"), msg.get("d") or {}
-                    if s is not None:
-                        self.sequence = s
-
-                    if op == 10:
-                        self.heartbeat_interval = d.get("heartbeat_interval", 41250) / 1000.0
-                        last_hb = time.time()
-                        self._sleep(random.uniform(0.4, 0.9))
-                        if self.gateway_session_id and self.sequence is not None:
-                            self.ws.send(
-                                json.dumps(
-                                    {
-                                        "op": 6,
-                                        "d": {
-                                            "token": self.token,
-                                            "session_id": self.gateway_session_id,
-                                            "seq": self.sequence,
-                                        },
-                                    }
-                                )
-                            )
-                        else:
-                            self._send_identify()
-                    elif op == 1:
-                        self.ws.send(json.dumps({"op": 1, "d": self.sequence}))
-                        last_hb = now
-                    elif op == 7:
-                        self.logger.warn("acc-phu", "Discord yeu cau Reconnect (op 7)")
-                        self.ws.close()
-                        break
-                    elif op == 9:
-                        if not d:
-                            self.gateway_session_id = ""
-                            self.sequence = None
-                        self._sleep(random.uniform(2.5, 4.5))
-                        self._send_identify()
-                    elif op == 0:
-                        if t == "READY":
-                            self.gateway_session_id = str(d.get("session_id", ""))
-                            u = d.get("user") or {}
-                            self.user_id = str(u.get("id", self.user_id))
-                            self.username = str(u.get("username", "alt"))
-                            self.connected = True
-                            self.logger.ok("acc-phu", f"Da ket noi ({self.username})")
-                            self._sleep(random.uniform(1.5, 2.5))
-                            self._join_vc()
-                        elif t == "RESUMED":
-                            self.connected = True
-                            self.logger.ok("acc-phu", f"Khoi phuc phien thanh cong ({self.username or 'alt'})")
-                            if not self.in_vc:
-                                self._join_vc()
-                        elif t == "VOICE_STATE_UPDATE":
-                            vs_uid = str(d.get("user_id") or "")
-                            if vs_uid == self.user_id:
-                                self.in_vc = str(d.get("channel_id") or "") == self.channel_id
-            except Exception as exc:
-                self.logger.warn("acc-phu", f"Loi ket noi acc phu: {exc}")
-            self.connected = False
-            self.in_vc = False
-            if not self.running or self._stop_event.is_set():
-                break
-            self._sleep(backoff)
-            backoff = min(60.0, backoff * 1.8)
-
-    def stop(self) -> None:
-        self.running = False
-        self.connected = False
-        self.in_vc = False
-        self._stop_event.set()
-        if self.ws and not self.ws.closed:
-            try:
-                if self.guild_id:
-                    self.ws.send(
-                        json.dumps(
-                            {
-                                "op": 4,
-                                "d": {
-                                    "guild_id": self.guild_id,
-                                    "channel_id": None,
-                                    "self_mute": True,
-                                    "self_deaf": True,
-                                    "self_video": False,
-                                },
-                            }
-                        )
-                    )
-            except Exception:
-                pass
-            self.ws.close()
-
-
 class SiloZoneWorker:
     """Engine duy nhat: 1 ket noi Gateway cho ca AutoBadge Go Live lan Custom Presence (Op 3)."""
 
@@ -1395,7 +1204,6 @@ class SiloZoneWorker:
         self.ws: MiniWebSocket | None = None
         self.voice_conn: VoiceConnection | None = None
         self.stream_conn: VoiceConnection | None = None
-        self.viewer_engine: ViewerEngine | None = None
 
         self.gateway_online = False
         self.gateway_session_id = ""
@@ -1422,6 +1230,8 @@ class SiloZoneWorker:
         self._presence_started_iso = datetime.now(timezone.utc).isoformat()
         self._external_asset_cache: dict[tuple[str, str], str] = {}
 
+        # Cache toan bo voice_states theo guild_id -> {user_id: channel_id}
+        self.guild_voice_states: dict[str, dict[str, str]] = {}
         self.channel_members: set[str] = set()
         self.stream_viewer_ids: set[str] = set()
         self.counted_session_seconds = 0.0
@@ -1541,15 +1351,49 @@ class SiloZoneWorker:
         except Exception as exc:
             self.logger.warn("presence", f"Khong the gui Opcode 3: {exc}")
 
+    def _refresh_channel_members_from_cache(self) -> None:
+        if not self.guild_id or not self.channel_id:
+            return
+        gmap = self.guild_voice_states.get(self.guild_id, {})
+        found = {
+            uid
+            for uid, cid in gmap.items()
+            if cid == self.channel_id and uid and uid != self.user_id
+        }
+        self.channel_members = found
+
+    def _ingest_guild_voice_states(self, guilds: list[dict[str, Any]]) -> None:
+        for g in guilds:
+            if not isinstance(g, dict):
+                continue
+            gid = str(g.get("id") or "")
+            if not gid:
+                continue
+            vstates = g.get("voice_states")
+            if not isinstance(vstates, list):
+                continue
+            gmap = self.guild_voice_states.setdefault(gid, {})
+            for vs in vstates:
+                if not isinstance(vs, dict):
+                    continue
+                uid = str(vs.get("user_id") or "")
+                cid = str(vs.get("channel_id") or "")
+                if not uid:
+                    continue
+                if cid:
+                    gmap[uid] = cid
+                else:
+                    gmap.pop(uid, None)
+        self._refresh_channel_members_from_cache()
+
     def get_viewer_count(self) -> int:
         members = set(self.channel_members) | set(self.stream_viewer_ids)
+        if self.voice_conn and self.voice_conn.running and not self.voice_conn.closed:
+            members.update(str(u) for u in self.voice_conn.connected_users if u)
+        if self.stream_conn and self.stream_conn.running and not self.stream_conn.closed:
+            members.update(str(u) for u in self.stream_conn.connected_users if u)
         if self.user_id:
             members.discard(str(self.user_id))
-        if self.viewer_engine and self.viewer_engine.running and self.viewer_engine.connected:
-            if self.viewer_engine.user_id:
-                members.add(str(self.viewer_engine.user_id))
-            else:
-                return max(len(members), 1)
         return len(members)
 
     def tick_timer(self) -> None:
@@ -1596,9 +1440,7 @@ class SiloZoneWorker:
             "viewers": self.get_viewer_count() if online else 0,
             "counted_session_seconds": int(self.counted_session_seconds),
             "delta_counted_seconds": self.drain_delta_seconds(),
-            "alt_viewer_online": bool(
-                online and self.viewer_engine and self.viewer_engine.running and self.viewer_engine.connected
-            ),
+            "alt_viewer_online": False,
             "current_presence": snap,
             "last_error": self.last_error,
         }
@@ -1641,16 +1483,8 @@ class SiloZoneWorker:
             or old_cfg.channel_id != new_cfg.channel_id
             or old_cfg.auto_stream != new_cfg.auto_stream
         )
-        alt_changed = (
-            old_cfg is None
-            or old_cfg.alt_viewer_enabled != new_cfg.alt_viewer_enabled
-            or old_cfg.alt_token != new_cfg.alt_token
-        )
-
         if target_changed:
             self._sync_stream_state()
-        elif alt_changed:
-            self._sync_viewer_engine()
 
     def _lookup_channel(self, channel_id: str) -> tuple[bool, str, str]:
         if not channel_id or not channel_id.isdigit():
@@ -1667,40 +1501,6 @@ class SiloZoneWorker:
         gid = str(data.get("guild_id", ""))
         name = str(data.get("name", "voice"))
         return bool(gid), gid, name
-
-    def _sync_viewer_engine(self) -> None:
-        cfg = self.config
-        should_run = bool(
-            cfg
-            and cfg.alt_viewer_enabled
-            and cfg.alt_token
-            and cfg.auto_stream
-            and self.guild_id
-            and self.channel_id
-            and self.session_alive
-        )
-        if not should_run:
-            if self.viewer_engine:
-                self.viewer_engine.stop()
-                self.viewer_engine = None
-            return
-
-        if (
-            self.viewer_engine
-            and self.viewer_engine.running
-            and self.viewer_engine.token == cfg.alt_token
-            and self.viewer_engine.guild_id == self.guild_id
-            and self.viewer_engine.channel_id == self.channel_id
-        ):
-            return
-
-        if self.viewer_engine:
-            self.viewer_engine.stop()
-            self.viewer_engine = None
-
-        self.logger.info("acc-phu", "Dang khoi dong acc phu ngoi phong thoai...")
-        self.viewer_engine = ViewerEngine(cfg.alt_token, self.logger)
-        self.viewer_engine.start(self.guild_id, self.channel_id)
 
     def _sync_stream_state(self) -> None:
         cfg = self.config
@@ -1724,7 +1524,7 @@ class SiloZoneWorker:
         self.channel_id = cfg.channel_id
         self.channel_name = cname
         self.last_error = None
-        self._sync_viewer_engine()
+        self._refresh_channel_members_from_cache()
         self._join_voice_channel()
 
     def _join_voice_channel(self) -> None:
@@ -1774,9 +1574,6 @@ class SiloZoneWorker:
                 )
             except Exception:
                 pass
-        if self.viewer_engine:
-            self.viewer_engine.stop()
-            self.viewer_engine = None
         if self.stream_conn:
             self.stream_conn.close()
             self.stream_conn = None
@@ -1803,9 +1600,6 @@ class SiloZoneWorker:
         if leave_vc:
             self._leave_stream_and_vc()
         else:
-            if self.viewer_engine:
-                self.viewer_engine.stop()
-                self.viewer_engine = None
             if self.stream_conn:
                 self.stream_conn.close()
                 self.stream_conn = None
@@ -1956,7 +1750,7 @@ class SiloZoneWorker:
             except Exception:
                 pass
             v = self.get_viewer_count()
-            state_txt = f"DANG LIVE ({v} nguoi xem)" if v > 0 else "TAM DUNG (0 nguoi xem)"
+            state_txt = f"DANG LIVE ({v} nguoi trong phong)" if v > 0 else "TAM DUNG (0 nguoi trong phong)"
             self.logger.live("stream", f"{state_txt} · da tinh {_format_timer(self.counted_session_seconds)}")
         elif self.config.auto_stream and self.config.channel_id and not self.voice_connected:
             self.logger.warn("watchdog", "Phat hien mat ket noi Voice — dang tu dong vao lai...")
@@ -1976,33 +1770,50 @@ class SiloZoneWorker:
             self._presence_started_ms = int(time.time() * 1000)
             self._presence_started_iso = datetime.now(timezone.utc).isoformat()
             self.last_error = None
+            self._ingest_guild_voice_states(d.get("guilds", []))
             self.logger.ok("xac-thuc", f"Gateway READY: {self.display_name} ({self.user_tag})")
             self.send_presence_update()
             if self.config and self.config.auto_stream and self.config.channel_id:
                 self._sync_stream_state()
 
         elif event_type == "READY_SUPPLEMENTAL":
-            if self.channel_id:
-                for g in d.get("guilds", []):
-                    for vs in g.get("voice_states", []):
-                        vs_cid = str(vs.get("channel_id") or "")
-                        vs_uid = str(vs.get("user_id") or "")
-                        if vs_cid == self.channel_id and vs_uid and vs_uid != self.user_id:
-                            self.channel_members.add(vs_uid)
+            self._ingest_guild_voice_states(d.get("guilds", []))
+
+        elif event_type == "GUILD_CREATE":
+            self._ingest_guild_voice_states([d])
 
         elif event_type == "VOICE_STATE_UPDATE":
             vs_uid = str(d.get("user_id") or "")
-            vs_cid = d.get("channel_id")
+            vs_cid = str(d.get("channel_id") or "")
+            vs_gid = str(d.get("guild_id") or "")
+            if vs_gid and vs_uid:
+                gmap = self.guild_voice_states.setdefault(vs_gid, {})
+                if vs_cid:
+                    gmap[vs_uid] = vs_cid
+                else:
+                    gmap.pop(vs_uid, None)
             if vs_uid == self.user_id:
                 if d.get("session_id"):
                     self.voice_session_id = str(d["session_id"])
-                if vs_cid and str(vs_cid) == self.channel_id:
+                if vs_cid and vs_cid == self.channel_id:
                     self._rejoining_voice = False
             elif self.channel_id:
-                if vs_cid and str(vs_cid) == self.channel_id:
+                prev_count = self.get_viewer_count()
+                if vs_cid and vs_cid == self.channel_id:
                     self.channel_members.add(vs_uid)
                 else:
                     self.channel_members.discard(vs_uid)
+                new_count = self.get_viewer_count()
+                if prev_count == 0 and new_count > 0:
+                    self.logger.ok(
+                        "phong-thoai",
+                        f"Phat hien {new_count} nguoi trong phong thoai — TU DONG TINH GIO stream!",
+                    )
+                elif prev_count > 0 and new_count == 0:
+                    self.logger.warn(
+                        "phong-thoai",
+                        "Phong thoai trong (0 nguoi) — TAM DUNG tinh gio cho toi khi co nguoi vao.",
+                    )
 
         elif event_type == "VOICE_SERVER_UPDATE":
             self._rejoining_voice = False
