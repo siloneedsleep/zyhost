@@ -1,8 +1,9 @@
-"""Dong bo cau hinh & trang thai Silo Zone qua MongoDB chung va/hoac API Moonys."""
+﻿"""Dong bo cau hinh & trang thai Silo Zone qua MongoDB chung va/hoac API Moonys."""
 from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -48,7 +49,7 @@ class SiloConfig:
     presence_status: str = "online"
     presence_type: int = 0
     presence_name: str = "Moonys Hub"
-    presence_details: str = "Silo Zone · AutoBadge 24/7"
+    presence_details: str = "Silo Zone Â· AutoBadge 24/7"
     presence_state: str = "siloneedsleep.xyz/moonys"
     presence_large_image: str = ""
     presence_small_image: str = ""
@@ -115,7 +116,7 @@ class SiloSyncClient:
             return None
         if MongoClient is None:
             if not self._mongo_disabled_warned:
-                self.logger.warn("dong-bo", "Chua cai pymongo — chi dung API /api/silo-zone/sync")
+                self.logger.warn("dong-bo", "Chua cai pymongo â€” chi dung API /api/silo-zone/sync")
                 self._mongo_disabled_warned = True
             return None
         if self._db is None:
