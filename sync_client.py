@@ -40,7 +40,7 @@ class SiloConfig:
     game_interval_minutes: int = 15
     game_batch_count: int = 1
     game_hours_per_game: float = 1.0
-    game_fingerprint: str = ""
+    game_fingerprints: list[str] = field(default_factory=list)
     game_claim_nonce: int = 0
     game_claim_count: int = 5
     game_claim_hours: float = 1.0
@@ -206,11 +206,15 @@ class SiloSyncClient:
             game_interval_minutes=max(5, min(120, int(doc.get("game_interval_minutes", 15) or 15))),
             game_batch_count=max(1, min(50, int(doc.get("game_batch_count", 1) or 1))),
             game_hours_per_game=max(0.25, min(24.0, float(doc.get("game_hours_per_game", 1.0) or 1.0))),
-            game_fingerprint=self._decrypt_optional(
-                doc.get("game_fingerprint_enc"),
-                "",
-                "game_fingerprint_enc",
-            ),
+            game_fingerprints=[
+                ln.strip()
+                for ln in self._decrypt_optional(
+                    doc.get("game_fingerprint_enc"),
+                    "",
+                    "game_fingerprint_enc",
+                ).splitlines()
+                if ln.strip()
+            ],
             game_claim_nonce=max(0, int(doc.get("game_claim_nonce", 0) or 0)),
             game_claim_count=max(1, min(200, int(doc.get("game_claim_count", 5) or 5))),
             game_claim_hours=max(0.25, min(24.0, float(doc.get("game_claim_hours", 1.0) or 1.0))),

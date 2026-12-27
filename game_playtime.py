@@ -101,6 +101,7 @@ class GamePlaytimeEngine:
 
         self._catalog: list[DetectableTitle] = []
         self._catalog_cursor = 0
+        self._fp_cursor = 0
 
         self._pending_game_hours = 0.0
         self._pending_games_claimed = 0
@@ -375,9 +376,11 @@ class GamePlaytimeEngine:
         duration_ms = max(60_000, int(hours_per_game * 3600 * 1000))
         accepted = 0
         last_title_name = titles[-1].display_name
+        fps = cfg.game_fingerprints
+        fp_info = f" · xoay tua {len(fps)} EF" if fps else ""
         self.logger.info(
             "game",
-            f"Bat dau gui ({reason}): {len(titles)} game x {hours_per_game:g}h...",
+            f"Bat dau gui ({reason}): {len(titles)} game x {hours_per_game:g}h{fp_info}...",
         )
 
         for idx in range(0, len(titles), DISPATCH_BATCH_LIMIT):
@@ -386,7 +389,11 @@ class GamePlaytimeEngine:
             chunk = titles[idx : idx + DISPATCH_BATCH_LIMIT]
             events: list[dict[str, Any]] = []
             for title in chunk:
-                events.extend(self._build_session_events(title, duration_ms, cfg.game_fingerprint))
+                fp = ""
+                if fps:
+                    fp = fps[self._fp_cursor % len(fps)]
+                    self._fp_cursor = (self._fp_cursor + 1) % len(fps)
+                events.extend(self._build_session_events(title, duration_ms, fp))
 
             status_code = self._post_batch(cfg.discord_token, cfg.cf_cookie, analytics_token, events)
             if status_code == 204:
