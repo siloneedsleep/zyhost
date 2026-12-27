@@ -1188,27 +1188,23 @@ class VoiceConnection:
 
 
 class ViewerEngine:
-    """Acc phu tu vao kenh thoai, bat tay Voice RTC that va gui Opcode 20 STREAM_WATCH."""
+    """Acc phu chi ket noi Gateway va ngoi yen trong kenh thoai (khong gui Op 20 / khong mo Voice RTC)."""
 
     def __init__(self, token: str, logger: ConsoleLogger) -> None:
         self.token = token.strip()
         self.logger = logger
         self.super_props, self.props_dict = build_super_props()
         self.ws: MiniWebSocket | None = None
-        self.voice_conn: VoiceConnection | None = None
         self.running = False
         self.connected = False
-        self.voice_connected = False
+        self.in_vc = False
         self.guild_id = ""
         self.channel_id = ""
-        self.stream_key = ""
         self.user_id = _user_id_from_token(self.token)
         self.username = ""
         self.gateway_session_id = ""
-        self.voice_session_id = ""
         self.heartbeat_interval = 41.25
         self.sequence: int | None = None
-        self._watched_key = ""
         self._stop_event = threading.Event()
 
     def start(self, guild_id: str, channel_id: str) -> None:
@@ -1218,30 +1214,8 @@ class ViewerEngine:
         self._stop_event.clear()
         threading.Thread(target=self._run, daemon=True).start()
 
-    def watch(self, stream_key: str, force: bool = False) -> None:
-        self.stream_key = stream_key
-        if not self.ws or self.ws.closed or not stream_key or not self.connected:
-            return
-        if not force and self._watched_key == stream_key:
-            return
-        try:
-            self.ws.send(json.dumps({"op": 20, "d": {"stream_key": stream_key}}))
-            self._watched_key = stream_key
-            self.logger.ok("acc-phu", f"Da gui Opcode 20 STREAM_WATCH ({self.username or 'alt'})")
-        except Exception:
-            pass
-
     def _sleep(self, seconds: float) -> None:
         self._stop_event.wait(timeout=max(0.0, seconds))
-
-    def _close_voice(self) -> None:
-        self.voice_connected = False
-        if self.voice_conn:
-            try:
-                self.voice_conn.close()
-            except Exception:
-                pass
-            self.voice_conn = None
 
     def _send_identify(self) -> None:
         if not self.ws or self.ws.closed:
@@ -1261,7 +1235,7 @@ class ViewerEngine:
         )
 
     def _join_vc(self) -> None:
-        if not self.ws or self.ws.closed or not self.guild_id or not self.channel_id:
+        if not self.ws or self.ws.closed or not self.connected or not self.guild_id or not self.channel_id:
             return
         try:
             self.ws.send(
@@ -1278,20 +1252,21 @@ class ViewerEngine:
                     }
                 )
             )
+            self.in_vc = True
+            self.logger.ok("acc-phu", f"Da vao phong thoai #{self.channel_id} ({self.username or 'alt'})")
         except Exception:
             pass
 
     def _run(self) -> None:
-        # Stagger startup de tranh trung mili-giay voi tai khoan chinh
-        self._sleep(random.uniform(2.0, 3.8))
-        backoff = 10.0
+        self._sleep(random.uniform(2.5, 4.5))
+        backoff = 15.0
 
         while self.running and not self._stop_event.is_set():
             try:
                 self.ws = MiniWebSocket(GATEWAY_URL, path="/?v=9&encoding=json")
                 self.ws.connect()
                 last_hb = time.time()
-                backoff = 10.0
+                backoff = 15.0
                 while self.running and not self._stop_event.is_set() and self.ws and not self.ws.closed:
                     now = time.time()
                     if now - last_hb > self.heartbeat_interval:
@@ -1304,8 +1279,11 @@ class ViewerEngine:
                         code = msg.get("code")
                         reason = msg.get("reason", "")
                         self.logger.warn("acc-phu", f"Gateway dong ket noi (ma {code}: {reason})")
-                        if code in (4004, 4010, 4011, 4012, 4013, 4014):
-                            self.logger.err("acc-phu", f"Dung acc phu do loi xac thuc/quyen (ma {code})")
+                        if code in (4003, 4004, 4010, 4011, 4012, 4013, 4014):
+                            self.logger.err(
+                                "acc-phu",
+                                f"Token acc phu bi tu choi/thu hoi (ma {code}) — dung acc phu, hay cap nhat Alt Token moi tren /moonys/silo-zone",
+                            )
                             self.running = False
                         break
 
@@ -1316,7 +1294,7 @@ class ViewerEngine:
                     if op == 10:
                         self.heartbeat_interval = d.get("heartbeat_interval", 41250) / 1000.0
                         last_hb = time.time()
-                        self._sleep(random.uniform(0.3, 0.7))
+                        self._sleep(random.uniform(0.4, 0.9))
                         if self.gateway_session_id and self.sequence is not None:
                             self.ws.send(
                                 json.dumps(
@@ -1343,7 +1321,7 @@ class ViewerEngine:
                         if not d:
                             self.gateway_session_id = ""
                             self.sequence = None
-                        self._sleep(random.uniform(2.0, 4.0))
+                        self._sleep(random.uniform(2.5, 4.5))
                         self._send_identify()
                     elif op == 0:
                         if t == "READY":
@@ -1352,66 +1330,22 @@ class ViewerEngine:
                             self.user_id = str(u.get("id", self.user_id))
                             self.username = str(u.get("username", "alt"))
                             self.connected = True
-                            self._watched_key = ""
                             self.logger.ok("acc-phu", f"Da ket noi ({self.username})")
-                            self._sleep(random.uniform(1.0, 2.0))
+                            self._sleep(random.uniform(1.5, 2.5))
                             self._join_vc()
                         elif t == "RESUMED":
                             self.connected = True
                             self.logger.ok("acc-phu", f"Khoi phuc phien thanh cong ({self.username or 'alt'})")
-                            if not self.voice_connected:
+                            if not self.in_vc:
                                 self._join_vc()
                         elif t == "VOICE_STATE_UPDATE":
                             vs_uid = str(d.get("user_id") or "")
                             if vs_uid == self.user_id:
-                                if d.get("session_id"):
-                                    self.voice_session_id = str(d["session_id"])
-                                if d.get("channel_id") is None:
-                                    self._close_voice()
-                                    self._watched_key = ""
-                        elif t == "VOICE_SERVER_UPDATE":
-                            v_token = d.get("token", "")
-                            v_endpoint = d.get("endpoint") or ""
-                            v_guild = str(d.get("guild_id") or self.guild_id)
-                            if v_token and v_endpoint and self.channel_id:
-                                self._close_voice()
-                                vc = VoiceConnection(
-                                    endpoint=v_endpoint,
-                                    server_id=v_guild,
-                                    user_id=self.user_id,
-                                    session_id=self.voice_session_id or self.gateway_session_id,
-                                    token=v_token,
-                                    logger=self.logger,
-                                    label="acc-phu-vc",
-                                    is_stream=False,
-                                    channel_id=self.channel_id,
-                                )
-                                if vc.connect():
-                                    vc.start_heartbeat()
-                                    vc.send_speaking(False)
-                                    vc.start_silence_pump()
-                                    self.voice_conn = vc
-                                    self.voice_connected = True
-                                    self.logger.ok("acc-phu", f"Da bat tay Voice RTC thanh cong ({self.username})")
-                                    if self.stream_key:
-                                        self._sleep(1.2)
-                                        self.watch(self.stream_key, force=True)
-                                else:
-                                    self.logger.warn("acc-phu", "Bat tay Voice RTC that bai, se thu lai...")
-                        elif t == "STREAM_CREATE":
-                            key = d.get("stream_key", "")
-                            if key and (not self.stream_key or key == self.stream_key):
-                                self._sleep(1.0)
-                                self.watch(key, force=True)
-                        elif t == "STREAM_DELETE":
-                            key = d.get("stream_key", "")
-                            if key and key == self._watched_key:
-                                self._watched_key = ""
+                                self.in_vc = str(d.get("channel_id") or "") == self.channel_id
             except Exception as exc:
                 self.logger.warn("acc-phu", f"Loi ket noi acc phu: {exc}")
             self.connected = False
-            self._close_voice()
-            self._watched_key = ""
+            self.in_vc = False
             if not self.running or self._stop_event.is_set():
                 break
             self._sleep(backoff)
@@ -1420,8 +1354,8 @@ class ViewerEngine:
     def stop(self) -> None:
         self.running = False
         self.connected = False
+        self.in_vc = False
         self._stop_event.set()
-        self._close_voice()
         if self.ws and not self.ws.closed:
             try:
                 if self.guild_id:
@@ -1764,11 +1698,9 @@ class SiloZoneWorker:
             self.viewer_engine.stop()
             self.viewer_engine = None
 
-        self.logger.info("acc-phu", "Dang khoi dong acc phu tu dong xem stream (Opcode 20)...")
+        self.logger.info("acc-phu", "Dang khoi dong acc phu ngoi phong thoai...")
         self.viewer_engine = ViewerEngine(cfg.alt_token, self.logger)
         self.viewer_engine.start(self.guild_id, self.channel_id)
-        if self.stream_key:
-            self.viewer_engine.stream_key = self.stream_key
 
     def _sync_stream_state(self) -> None:
         cfg = self.config
@@ -2023,8 +1955,6 @@ class SiloZoneWorker:
                 self.ws.send(json.dumps({"op": 22, "d": {"stream_key": self.stream_key, "paused": False}}))
             except Exception:
                 pass
-            if self.viewer_engine:
-                self.viewer_engine.watch(self.stream_key)
             v = self.get_viewer_count()
             state_txt = f"DANG LIVE ({v} nguoi xem)" if v > 0 else "TAM DUNG (0 nguoi xem)"
             self.logger.live("stream", f"{state_txt} · da tinh {_format_timer(self.counted_session_seconds)}")
@@ -2126,8 +2056,6 @@ class SiloZoneWorker:
                 self.stream_viewer_ids = {str(u) for u in viewer_ids if str(u) != self.user_id}
             if self.ws and not self.ws.closed and self.stream_key:
                 self.ws.send(json.dumps({"op": 22, "d": {"stream_key": self.stream_key, "paused": False}}))
-            if self.viewer_engine and self.stream_key:
-                self.viewer_engine.watch(self.stream_key)
             self.logger.live("stream", f"Go Live da bat! key={self.stream_key}")
 
         elif event_type == "STREAM_UPDATE":
