@@ -1232,6 +1232,10 @@ class SiloZoneWorker:
 
         # Cache toan bo voice_states theo guild_id -> {user_id: channel_id}
         self.guild_voice_states: dict[str, dict[str, str]] = {}
+        # Cache channel_id -> (guild_id, channel_name) tu Gateway READY/GUILD_CREATE (tranh REST 429)
+        self.channel_cache: dict[str, tuple[str, str]] = {}
+        self.analytics_token = ""
+        self.on_analytics_token: Any = None
         self.channel_members: set[str] = set()
         self.stream_viewer_ids: set[str] = set()
         self.counted_session_seconds = 0.0
@@ -1369,6 +1373,16 @@ class SiloZoneWorker:
             gid = str(g.get("id") or "")
             if not gid:
                 continue
+            # Cache kenh thoai / san khau tu Gateway (khong can goi REST /channels -> tranh 429)
+            channels = g.get("channels")
+            if isinstance(channels, list):
+                for ch in channels:
+                    if not isinstance(ch, dict):
+                        continue
+                    cid_str = str(ch.get("id") or "")
+                    ctype = ch.get("type")
+                    if cid_str and ctype in (2, 13):
+                        self.channel_cache[cid_str] = (gid, str(ch.get("name") or "voice"))
             vstates = g.get("voice_states")
             if not isinstance(vstates, list):
                 continue
@@ -1489,6 +1503,9 @@ class SiloZoneWorker:
     def _lookup_channel(self, channel_id: str) -> tuple[bool, str, str]:
         if not channel_id or not channel_id.isdigit():
             return False, "", ""
+        cached = self.channel_cache.get(channel_id)
+        if cached:
+            return True, cached[0], cached[1]
         code, data = _discord_api_get(
             f"https://discord.com/api/v9/channels/{channel_id}",
             self.active_token,
@@ -1500,6 +1517,8 @@ class SiloZoneWorker:
             return False, "", ""
         gid = str(data.get("guild_id", ""))
         name = str(data.get("name", "voice"))
+        if gid:
+            self.channel_cache[channel_id] = (gid, name)
         return bool(gid), gid, name
 
     def _sync_stream_state(self) -> None:
@@ -1770,6 +1789,14 @@ class SiloZoneWorker:
             self._presence_started_ms = int(time.time() * 1000)
             self._presence_started_iso = datetime.now(timezone.utc).isoformat()
             self.last_error = None
+            gw_atoken = str(d.get("analytics_token") or "")
+            if gw_atoken:
+                self.analytics_token = gw_atoken
+                if callable(self.on_analytics_token):
+                    try:
+                        self.on_analytics_token(gw_atoken, self.active_token)
+                    except Exception:
+                        pass
             self._ingest_guild_voice_states(d.get("guilds", []))
             self.logger.ok("xac-thuc", f"Gateway READY: {self.display_name} ({self.user_tag})")
             self.send_presence_update()
@@ -1778,6 +1805,14 @@ class SiloZoneWorker:
 
         elif event_type == "READY_SUPPLEMENTAL":
             self._ingest_guild_voice_states(d.get("guilds", []))
+            if (
+                self.config
+                and self.config.auto_stream
+                and self.config.channel_id
+                and not self.voice_connected
+                and self.channel_id != self.config.channel_id
+            ):
+                self._sync_stream_state()
 
         elif event_type == "GUILD_CREATE":
             self._ingest_guild_voice_states([d])

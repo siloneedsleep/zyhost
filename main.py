@@ -40,6 +40,7 @@ def main() -> int:
     sync_client = SiloSyncClient(logger)
     worker = SiloZoneWorker(logger, video_path=video_path)
     game_engine = GamePlaytimeEngine(logger)
+    worker.on_analytics_token = game_engine.set_gateway_analytics_token
     game_engine.start()
 
     if not sync_client.mongo_uri and not (sync_client.sync_url and sync_client.sync_secret):

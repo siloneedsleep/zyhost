@@ -130,6 +130,20 @@ class GamePlaytimeEngine:
             if self.last_processed_claim_nonce is None and nonce is not None:
                 self.last_processed_claim_nonce = max(0, int(nonce))
 
+    def set_gateway_analytics_token(self, analytics_token: str, discord_token: str) -> None:
+        """Nhan analytics_token truc tiep tu Gateway READY (khong can goi REST -> tranh HTTP 429)."""
+        atoken = (analytics_token or "").strip()
+        if not atoken:
+            return
+        with self._lock:
+            self._analytics_token = atoken
+            self._token_for_analytics = discord_token
+            self._analytics_fetched_at = time.time()
+            if self.last_game_error and "analytics_token" in self.last_game_error:
+                self.last_game_error = None
+            self._wake_event.set()
+        self.logger.ok("game", "Da nhan analytics_token truc tiep tu Gateway READY (khong bi 429)")
+
     def apply_config(self, cfg: SiloConfig) -> None:
         with self._lock:
             old = self.config
@@ -207,30 +221,33 @@ class GamePlaytimeEngine:
             self.logger.warn("game", f"Khong the tai danh muc game Discord: {exc}")
         return self._catalog
 
-    def _ensure_analytics_token(self, token: str) -> str:
+    def _ensure_analytics_token(self, token: str, cookie: str = "") -> str:
         now = time.time()
-        if (
-            self._analytics_token
-            and self._token_for_analytics == token
-            and (now - self._analytics_fetched_at) < ANALYTICS_TOKEN_MAX_AGE
-        ):
-            return self._analytics_token
-        req = urllib.request.Request(
-            REST_IDENTITY_URL,
-            headers={
-                "authorization": token,
-                "user-agent": USER_AGENT,
-                "x-super-properties": self._super_props_b64,
-            },
-        )
+        with self._lock:
+            if (
+                self._analytics_token
+                and self._token_for_analytics == token
+                and (now - self._analytics_fetched_at) < ANALYTICS_TOKEN_MAX_AGE
+            ):
+                return self._analytics_token
+        headers = {
+            "authorization": token,
+            "user-agent": USER_AGENT,
+            "x-super-properties": self._super_props_b64,
+        }
+        norm_cookie = _normalize_cookie_header(cookie)
+        if norm_cookie:
+            headers["cookie"] = norm_cookie
+        req = urllib.request.Request(REST_IDENTITY_URL, headers=headers)
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         atoken = str(data.get("analytics_token") or "")
         if not atoken:
             raise RuntimeError("Discord khong tra ve analytics_token")
-        self._analytics_token = atoken
-        self._token_for_analytics = token
-        self._analytics_fetched_at = now
+        with self._lock:
+            self._analytics_token = atoken
+            self._token_for_analytics = token
+            self._analytics_fetched_at = now
         return atoken
 
     def _pick_titles(self, count: int) -> list[DetectableTitle]:
@@ -362,7 +379,21 @@ class GamePlaytimeEngine:
             return
 
         try:
-            analytics_token = self._ensure_analytics_token(cfg.discord_token)
+            analytics_token = self._ensure_analytics_token(cfg.discord_token, cfg.cf_cookie)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                retry_after = 120.0
+                try:
+                    retry_after = max(60.0, float(exc.headers.get("Retry-After", "120")))
+                except Exception:
+                    pass
+                self._next_auto_run_ts = time.time() + retry_after
+                self.last_game_error = f"Tam bi gioi han toc do (HTTP 429) — tu dong thu lai sau {int(retry_after)}s."
+                self.logger.warn("game", self.last_game_error)
+            else:
+                self.last_game_error = f"Khong lay duoc analytics_token (HTTP {exc.code})"
+                self.logger.err("game", self.last_game_error)
+            return
         except Exception as exc:
             self.last_game_error = f"Khong lay duoc analytics_token ({redact_secret(str(exc), (cfg.discord_token,))})"
             self.logger.err("game", self.last_game_error)
