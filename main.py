@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env", override=False)
 
+from game_playtime import GamePlaytimeEngine
 from logger import ConsoleLogger
 from streamer import HAS_DAVE, SiloZoneWorker, resolve_ffmpeg_binary
 from sync_client import SiloSyncClient
@@ -38,6 +39,8 @@ def main() -> int:
 
     sync_client = SiloSyncClient(logger)
     worker = SiloZoneWorker(logger, video_path=video_path)
+    game_engine = GamePlaytimeEngine(logger)
+    game_engine.start()
 
     if not sync_client.mongo_uri and not (sync_client.sync_url and sync_client.sync_secret):
         logger.err(
@@ -73,32 +76,36 @@ def main() -> int:
             if now - last_sync_ts >= sync_interval or not first_sync_done:
                 last_sync_ts = now
                 payload = worker.build_status_payload()
+                payload.update(game_engine.build_status_fields(is_online=payload["is_online"]))
                 cfg, total_hours, mode = sync_client.sync_heartbeat(payload)
                 if cfg is not None:
                     if not first_sync_done:
                         logger.ok(
                             "dong-bo",
-                            f"Ket noi {mode} thanh cong · config v{cfg.config_version} · tong gio: {(total_hours or 0.0):.2f}h",
+                            f"Ket noi {mode} thanh cong · config v{cfg.config_version} · tong gio stream: {(total_hours or 0.0):.2f}h",
                         )
                         first_sync_done = True
                     if cfg.config_version != last_config_version:
                         logger.info(
                             "cau-hinh",
-                            f"Ap dung cau hinh v{cfg.config_version} (auto_stream={cfg.auto_stream}, alt={cfg.alt_viewer_enabled}, presence={cfg.presence_enabled})",
+                            f"Ap dung cau hinh v{cfg.config_version} (stream={cfg.auto_stream}, game={cfg.game_playtime_enabled}, presence={cfg.presence_enabled})",
                         )
                         last_config_version = cfg.config_version
                         worker.apply_config(cfg)
+                        game_engine.apply_config(cfg)
                 elif not first_sync_done:
                     logger.warn("dong-bo", "Chua nhan duoc cau hinh tu Web Moonys — se thu lai...")
                     first_sync_done = True
 
             time.sleep(1.0)
     finally:
+        game_engine.stop()
         worker.shutdown()
         try:
             final_payload = worker.build_status_payload(is_online_override=False)
+            final_payload.update(game_engine.build_status_fields(is_online=False))
             sync_client.sync_heartbeat(final_payload)
-            logger.ok("tat-may", "Da cap nhat is_online=false va luu gio stream sach se.")
+            logger.ok("tat-may", "Da cap nhat is_online=false va luu gio stream/game sach se.")
         except Exception as exc:
             logger.warn("tat-may", f"Khong the gui heartbeat cuoi: {exc}")
         sync_client.close()

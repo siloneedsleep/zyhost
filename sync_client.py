@@ -36,6 +36,14 @@ class SiloConfig:
     discord_token: str = ""
     alt_token: str = ""
     cf_cookie: str = ""
+    game_playtime_enabled: bool = False
+    game_interval_minutes: int = 15
+    game_batch_count: int = 1
+    game_hours_per_game: float = 1.0
+    game_fingerprint: str = ""
+    game_claim_nonce: int = 0
+    game_claim_count: int = 5
+    game_claim_hours: float = 1.0
     presence_enabled: bool = True
     presence_status: str = "online"
     presence_type: int = 0
@@ -194,6 +202,18 @@ class SiloSyncClient:
                 os.getenv("CF_CLEARANCE_COOKIE", ""),
                 "cf_cookie_enc",
             ),
+            game_playtime_enabled=bool(doc.get("game_playtime_enabled", False)),
+            game_interval_minutes=max(5, min(120, int(doc.get("game_interval_minutes", 15) or 15))),
+            game_batch_count=max(1, min(50, int(doc.get("game_batch_count", 1) or 1))),
+            game_hours_per_game=max(0.25, min(24.0, float(doc.get("game_hours_per_game", 1.0) or 1.0))),
+            game_fingerprint=self._decrypt_optional(
+                doc.get("game_fingerprint_enc"),
+                "",
+                "game_fingerprint_enc",
+            ),
+            game_claim_nonce=max(0, int(doc.get("game_claim_nonce", 0) or 0)),
+            game_claim_count=max(1, min(200, int(doc.get("game_claim_count", 5) or 5))),
+            game_claim_hours=max(0.25, min(24.0, float(doc.get("game_claim_hours", 1.0) or 1.0))),
             presence_enabled=bool(doc.get("presence_enabled", True)),
             presence_status=status_val,
             presence_type=type_val,
@@ -225,6 +245,12 @@ class SiloSyncClient:
 
                     delta_sec = float(safe_payload.get("delta_counted_seconds") or 0.0)
                     delta_hours = (delta_sec / 3600.0) if (0.0 < delta_sec <= 3600.0) else 0.0
+                    delta_game_hours = float(safe_payload.get("delta_game_hours") or 0.0)
+                    if not (0.0 < delta_game_hours <= 5000.0):
+                        delta_game_hours = 0.0
+                    delta_games = int(safe_payload.get("delta_games_claimed") or 0)
+                    if not (0 < delta_games <= 500):
+                        delta_games = 0
 
                     set_fields: dict[str, Any] = {
                         "id": SILO_DEFAULT_DOC_ID,
@@ -234,22 +260,46 @@ class SiloSyncClient:
                         "counted_session_seconds": max(
                             0, int(safe_payload.get("counted_session_seconds", 0) or 0)
                         ),
-                        "alt_viewer_online": bool(safe_payload.get("alt_viewer_online", False)),
+                        "alt_viewer_online": False,
+                        "game_active": bool(safe_payload.get("game_active", False)),
                         "current_presence": safe_payload.get("current_presence"),
                         "last_error": safe_payload.get("last_error"),
+                        "last_game_error": safe_payload.get("last_game_error"),
                         "last_heartbeat_at": now,
                     }
+                    if safe_payload.get("last_game_name"):
+                        set_fields["last_game_name"] = str(safe_payload["last_game_name"])[:128]
+                    if safe_payload.get("last_game_sync_at"):
+                        try:
+                            set_fields["last_game_sync_at"] = datetime.fromisoformat(
+                                str(safe_payload["last_game_sync_at"]).replace("Z", "+00:00")
+                            )
+                        except Exception:
+                            pass
+                    if safe_payload.get("last_processed_claim_nonce") is not None:
+                        set_fields["last_processed_claim_nonce"] = int(
+                            safe_payload["last_processed_claim_nonce"]
+                        )
 
                     existing = statuses.find_one(
                         {"_id": SILO_DEFAULT_DOC_ID}, {"total_stream_hours": 1}
                     )
                     if existing is not None:
-                        update_op: dict[str, Any] = {"$set": set_fields}
+                        inc_fields: dict[str, Any] = {}
                         if delta_hours > 0:
-                            update_op["$inc"] = {"total_stream_hours": delta_hours}
+                            inc_fields["total_stream_hours"] = delta_hours
+                        if delta_game_hours > 0:
+                            inc_fields["total_game_hours"] = delta_game_hours
+                        if delta_games > 0:
+                            inc_fields["total_games_claimed"] = delta_games
+                        update_op: dict[str, Any] = {"$set": set_fields}
+                        if inc_fields:
+                            update_op["$inc"] = inc_fields
                         statuses.update_one({"_id": SILO_DEFAULT_DOC_ID}, update_op)
                     else:
                         set_fields["total_stream_hours"] = delta_hours
+                        set_fields["total_game_hours"] = delta_game_hours
+                        set_fields["total_games_claimed"] = delta_games
                         statuses.update_one(
                             {"_id": SILO_DEFAULT_DOC_ID},
                             {"$set": set_fields},
