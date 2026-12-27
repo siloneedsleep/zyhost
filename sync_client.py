@@ -53,7 +53,7 @@ class SiloConfig:
     presence_status: str = "online"
     presence_type: int = 0
     presence_name: str = "Moonys Hub"
-    presence_details: str = "Silo Zone · AutoBadge 24/7"
+    presence_details: str = "Playground · AutoBadge 24/7"
     presence_state: str = "siloneedsleep.xyz/moonys"
     presence_large_image: str = ""
     presence_small_image: str = ""

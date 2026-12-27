@@ -61,7 +61,7 @@ class ConsoleLogger:
         with self._lock:
             print(f"{self._c(self.CYAN)}{sep}{self._c(self.RESET)}", flush=True)
             print(
-                f"  {self._c(self.WHITE)}SILO ZONE WORKER (zyhost) — AUTOBADGE & CUSTOM PRESENCE{self._c(self.RESET)}",
+                f"  {self._c(self.WHITE)}PLAYGROUND / SILO ZONE WORKER (zyhost) — AUTOBADGE & CUSTOM PRESENCE{self._c(self.RESET)}",
                 flush=True,
             )
             print(

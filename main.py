@@ -113,11 +113,11 @@ def main() -> int:
                         )
                         first_sync_done = True
 
-                    # 1. Dung worker cac tai khoan da het han goi Silo Zone Pass
+                    # 1. Dung worker cac tai khoan da het han goi Playground Pass
                     expired_payloads: dict[str, dict[str, Any]] = {}
                     for uid in list(slots.keys()):
                         if uid not in cfg_map:
-                            expired_payloads[uid] = _stop_slot(uid, "het han Silo Zone Pass")
+                            expired_payloads[uid] = _stop_slot(uid, "het han Playground Pass")
                     if expired_payloads:
                         try:
                             sync_client.sync_heartbeat_multi(expired_payloads)

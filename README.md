@@ -1,11 +1,11 @@
-# Silo Zone Host Worker (`zyhost`)
+# Playground / Silo Zone Host Worker (`zyhost`)
 
-Worker Python chạy headless 24/7 trên **Pterodactyl Daemon (Linux Python 3.11 / 3.12)**, đồng bộ trực tiếp với khu vực **Silo Zone** trên Web Moonys (`/moonys/silo-zone`).
+Worker Python chạy headless 24/7 trên **Pterodactyl Daemon (Linux Python 3.11 / 3.12)**, đồng bộ trực tiếp với khu vực **Playground** (và **Silo Zone** cho Owner) trên Web Moonys (`/moonys/playground`, `/moonys/silo-zone`).
 
 ## Tính năng chính
 - **Headless 100% chuẩn Linux:** Khởi động thẳng từ `main.py`, không chờ `input()`, bắt `SIGTERM` / `SIGINT` để dừng Go Live và lưu giờ sạch sẽ khi bấm **Stop** trên Pterodactyl.
 - **Một kết nối Gateway duy nhất:** Gộp **AutoBadge Go Live Streamer** (Voice Gateway v8/v9, DAVE E2EE, Alt Viewer Opcode 20, FFmpeg + `imageio-ffmpeg` fallback) và **Custom Presence (Opcode 3)**.
-- **Hot-Reload thời gian thực:** Theo dõi `config_version` mỗi 10–15s qua chung MongoDB (`MONGO_URI`) và/hoặc HTTP API `POST /api/silo-zone/sync` — đổi Presence / Channel ID / Token trên web `/moonys/silo-zone` là tự áp dụng ngay không cần restart container.
+- **Hot-Reload thời gian thực:** Theo dõi `config_version` mỗi 10–15s qua chung MongoDB (`MONGO_URI`) và/hoặc HTTP API `POST /api/silo-zone/sync` — đổi Presence / Channel ID / Token trên web `/moonys/playground` là tự áp dụng ngay không cần restart container.
 - **Bảo mật AES-256-GCM:** Tự giải mã `discord_token_enc`, `alt_token_enc`, `cf_cookie_enc` trong bộ nhớ bằng `SILO_ENCRYPTION_KEY` (khớp 100% chuẩn Web Moonys).
 
 ## Cài đặt nhanh trên Pterodactyl Panel

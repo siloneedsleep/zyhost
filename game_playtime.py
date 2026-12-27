@@ -464,7 +464,8 @@ class GamePlaytimeEngine:
             self.last_game_error = "Chua co Main Discord Token de gui gio choi game."
             return
         if not cfg.cf_cookie:
-            self.last_game_error = "Thieu cf_clearance Cookie — hay dien Cookie trong muc Xac thuc tren /moonys/silo-zone."
+            zone_path = "/moonys/silo-zone" if self.account_uid == "914831312295165982" else "/moonys/playground"
+            self.last_game_error = f"Thieu cf_clearance Cookie — hay dien Cookie trong muc Xac thuc tren {zone_path}."
             self.logger.warn("game", self.last_game_error)
             return
 

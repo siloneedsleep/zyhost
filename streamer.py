@@ -1369,7 +1369,8 @@ class SiloZoneWorker:
         activities: list[dict[str, Any]] = []
         atype = int(cfg.presence_type)
         if atype == 4:
-            custom_text = (cfg.presence_state or cfg.presence_name or "Silo Zone").strip()[:128]
+            default_brand = "Silo Zone" if self.account_uid == "914831312295165982" else "Playground"
+            custom_text = (cfg.presence_state or cfg.presence_name or default_brand).strip()[:128]
             activities.append({"name": "Custom Status", "type": 4, "state": custom_text})
         else:
             act: dict[str, Any] = {
@@ -1542,7 +1543,8 @@ class SiloZoneWorker:
             if self.active_token:
                 self._start_gateway_session()
             else:
-                self.last_error = "Chua cau hinh Main Discord Token tren trang /moonys/silo-zone."
+                zone_path = "/moonys/silo-zone" if self.account_uid == "914831312295165982" else "/moonys/playground"
+                self.last_error = f"Chua cau hinh Main Discord Token tren trang {zone_path}."
                 self.logger.warn("xac-thuc", self.last_error)
             return
 
