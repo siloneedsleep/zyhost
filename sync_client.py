@@ -5,6 +5,7 @@ import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -354,18 +355,34 @@ class SiloSyncClient:
         if self.sync_url and self.sync_secret:
             try:
                 body = json.dumps(safe_payload).encode("utf-8")
-                req = urllib.request.Request(
-                    self.sync_url,
-                    method="POST",
-                    data=body,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {self.sync_secret}",
-                        "User-Agent": "SiloZone-zyhost/1.0",
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=12) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                target_url = self.sync_url
+                headers = {
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.sync_secret}",
+                    "User-Agent": "SiloZone-zyhost/1.0",
+                }
+                data = None
+                for _ in range(4):
+                    req = urllib.request.Request(
+                        target_url,
+                        method="POST",
+                        data=body,
+                        headers=headers,
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=12) as resp:
+                            data = json.loads(resp.read().decode("utf-8"))
+                        break
+                    except urllib.error.HTTPError as exc:
+                        if exc.code in (301, 302, 307, 308):
+                            loc = exc.headers.get("Location") if exc.headers else None
+                            if loc:
+                                next_url = urllib.parse.urljoin(target_url, loc)
+                                if exc.code in (301, 308):
+                                    self.sync_url = next_url
+                                target_url = next_url
+                                continue
+                        raise
                 cfg_obj = data.get("config") if isinstance(data, dict) else None
                 total_h = data.get("total_stream_hours") if isinstance(data, dict) else None
                 return (
