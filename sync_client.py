@@ -110,6 +110,9 @@ class SiloSyncClient:
         self._db: Any = None
         self._mongo_disabled_warned = False
         self._last_decrypt_error = ""
+        self._mongo_fail_count = 0
+        self._mongo_skip_until = 0.0
+        self._mongo_warned_at = 0.0
 
     def _get_db(self) -> Any:
         if not self.mongo_uri:
@@ -123,7 +126,7 @@ class SiloSyncClient:
             kwargs: dict[str, Any] = {
                 "maxPoolSize": 2,
                 "minPoolSize": 0,
-                "serverSelectionTimeoutMS": 8000,
+                "serverSelectionTimeoutMS": 6000,
                 "connectTimeoutMS": 8000,
                 "socketTimeoutMS": 15000,
                 "retryWrites": True,
@@ -240,7 +243,11 @@ class SiloSyncClient:
             safe_payload["last_error"] = redact_secret(str(safe_payload["last_error"]))
 
         # Uu tien MongoDB truc tiep
-        if self.mongo_uri and MongoClient is not None:
+        api_ok = bool(self.sync_url and self.sync_secret)
+        mongo_on = bool(self.mongo_uri and MongoClient is not None)
+        if mongo_on and api_ok and time.time() < self._mongo_skip_until:
+            mongo_on = False
+        if mongo_on:
             try:
                 db = self._get_db()
                 if db is not None:
@@ -318,12 +325,29 @@ class SiloSyncClient:
                         {"_id": SILO_DEFAULT_DOC_ID}, {"total_stream_hours": 1}
                     )
                     total_hours = float((st_doc or {}).get("total_stream_hours", 0.0) or 0.0)
+                    self._mongo_fail_count = 0
                     return self._parse_config_doc(cfg_doc), round(total_hours, 3), "mongodb"
             except Exception as exc:
-                self.logger.warn(
-                    "dong-bo",
-                    f"Khong the dong bo MongoDB ({redact_secret(str(exc), (self.mongo_uri,))}), thu API...",
-                )
+                self._mongo_fail_count += 1
+                now_t = time.time()
+                if now_t - self._mongo_warned_at > 120:
+                    self._mongo_warned_at = now_t
+                    short = redact_secret(str(exc), (self.mongo_uri,)).split(", Timeout")[0][:160]
+                    hint = (
+                        "chuyen sang API, thu lai MongoDB sau 5 phut"
+                        if api_ok
+                        else "them IP host vao Atlas Network Access (0.0.0.0/0) hoac dat MOONYS_SYNC_URL + SILO_SYNC_SECRET"
+                    )
+                    self.logger.warn("dong-bo", f"MongoDB loi ({short}) - {hint}")
+                if api_ok and self._mongo_fail_count >= 2:
+                    self._mongo_skip_until = now_t + 300
+                    self._mongo_fail_count = 0
+                try:
+                    if self._client is not None:
+                        self._client.close()
+                except Exception:
+                    pass
+                self._client = None
                 self._db = None
 
         # Fallback: HTTP POST /api/silo-zone/sync
