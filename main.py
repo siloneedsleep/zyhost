@@ -148,7 +148,7 @@ def main() -> int:
 
                         slot = slots.get(uid)
                         if slot is None:
-                            worker = SiloZoneWorker(logger, video_path=video_path)
+                            worker = SiloZoneWorker(logger, video_path=video_path, account_uid=uid)
                             game_engine = GamePlaytimeEngine(logger, user_id=uid)
                             worker.on_analytics_token = game_engine.set_gateway_analytics_token
                             game_engine.start()

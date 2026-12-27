@@ -1190,10 +1190,20 @@ class VoiceConnection:
 class SiloZoneWorker:
     """Engine duy nhat: 1 ket noi Gateway cho ca AutoBadge Go Live lan Custom Presence (Op 3)."""
 
-    def __init__(self, logger: ConsoleLogger, video_path: str) -> None:
+    def __init__(self, logger: ConsoleLogger, video_path: str, account_uid: str = "") -> None:
         self.logger = logger
         self.video_path = video_path
+        self.account_uid = str(account_uid or "").strip()
         self.super_props, self.props_dict = build_super_props()
+
+        raw_sync_url = os.getenv("MOONYS_SYNC_URL", "").strip()
+        self._sync_secret = os.getenv("SILO_SYNC_SECRET", "").strip()
+        self._vercel_proxy_url = ""
+        if raw_sync_url and self._sync_secret:
+            if raw_sync_url.rstrip("/").endswith("/sync"):
+                self._vercel_proxy_url = raw_sync_url.rstrip("/")[:-5] + "/science"
+            else:
+                self._vercel_proxy_url = raw_sync_url.rstrip("/") + "/science"
 
         self._lock = threading.RLock()
         self.config: SiloConfig | None = None
@@ -1245,9 +1255,45 @@ class SiloZoneWorker:
         self._token_invalid = False
         self.profile_badges: list[dict[str, str]] = []
         self._badges_last_attempt = 0.0
+        self._badges_backoff_until = 0.0
         self._badges_fetching = False
 
         self._gw_thread: threading.Thread | None = None
+
+    def _call_vercel_proxy(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+        if not self._vercel_proxy_url or not self._sync_secret:
+            return None
+        req_payload = dict(payload)
+        if self.account_uid and "user_id" not in req_payload:
+            req_payload["user_id"] = self.account_uid
+        body = json.dumps(req_payload).encode("utf-8")
+        target_url = self._vercel_proxy_url
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self._sync_secret}",
+            "User-Agent": "SiloZone-zyhost/1.0",
+        }
+        for _ in range(4):
+            req = urllib.request.Request(target_url, data=body, method="POST", headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=18) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, dict):
+                    return int(data.get("status") or 0), data
+                return None
+            except urllib.error.HTTPError as exc:
+                if exc.code in (301, 302, 307, 308):
+                    loc = exc.headers.get("Location") if exc.headers else None
+                    if loc:
+                        next_url = urllib.parse.urljoin(target_url, loc)
+                        if exc.code in (301, 308):
+                            self._vercel_proxy_url = next_url
+                        target_url = next_url
+                        continue
+                return None
+            except Exception:
+                return None
+        return None
 
     def _resolve_external_image(self, raw_img: str, app_id: str, token: str) -> str:
         val = (raw_img or "").strip()
@@ -1271,6 +1317,25 @@ class SiloZoneWorker:
         cache_key = (app_id, val)
         if cache_key in self._external_asset_cache:
             return self._external_asset_cache[cache_key]
+        if self._vercel_proxy_url and self._sync_secret:
+            proxy_res = self._call_vercel_proxy(
+                {
+                    "action": "external_assets",
+                    "application_id": app_id,
+                    "image_url": val,
+                    "user_agent": USER_AGENT,
+                    "super_properties": self.super_props,
+                }
+            )
+            if proxy_res is not None:
+                p_code, p_data = proxy_res
+                ext_path = str(p_data.get("external_asset_path") or "").strip()
+                if p_code == 200 and ext_path:
+                    mp_path = f"mp:{ext_path}"
+                    self._external_asset_cache[cache_key] = mp_path
+                    return mp_path
+                self.logger.warn("presence", f"Proxy Vercel external-assets tra HTTP {p_code}")
+                return ""
         try:
             req = urllib.request.Request(
                 f"https://discord.com/api/v9/applications/{app_id}/external-assets",
@@ -1763,6 +1828,8 @@ class SiloZoneWorker:
         now = time.time()
         if self._badges_fetching or not self.user_id or not self.active_token:
             return
+        if now < self._badges_backoff_until:
+            return
         interval = 1800.0 if self.profile_badges else 600.0
         if now - self._badges_last_attempt < interval:
             return
@@ -1771,13 +1838,53 @@ class SiloZoneWorker:
 
         def _job() -> None:
             try:
+                if self._vercel_proxy_url and self._sync_secret:
+                    proxy_res = self._call_vercel_proxy(
+                        {
+                            "action": "profile_badges",
+                            "target_discord_user_id": self.user_id,
+                            "user_agent": USER_AGENT,
+                            "super_properties": self.super_props,
+                        }
+                    )
+                    if proxy_res is not None:
+                        code, data = proxy_res
+                        if code == 200 and isinstance(data.get("badges"), list):
+                            out: list[dict[str, str]] = []
+                            for b in data.get("badges", []) or []:
+                                if isinstance(b, dict) and b.get("id"):
+                                    out.append(
+                                        {
+                                            "id": str(b.get("id"))[:64],
+                                            "description": str(b.get("description", ""))[:120],
+                                            "icon": str(b.get("icon", ""))[:64],
+                                        }
+                                    )
+                            self.profile_badges = out[:30]
+                            self._badges_backoff_until = 0.0
+                            self.logger.ok("huy-hieu", f"Da dong bo {len(out)} huy hieu tu ho so Discord")
+                        elif code == 429:
+                            try:
+                                ra = float(data.get("retry_after") or 0)
+                            except Exception:
+                                ra = 0.0
+                            wait_s = max(900.0, ra + 15.0)
+                            self._badges_backoff_until = time.time() + wait_s
+                            self.logger.warn(
+                                "huy-hieu",
+                                f"Ho so Discord tam gioi han (429) - se thu lai sau {int(wait_s // 60)} phut",
+                            )
+                        else:
+                            self.logger.warn("huy-hieu", f"Khong lay duoc huy hieu qua proxy (HTTP {code})")
+                        return
+
                 url = (
                     f"https://discord.com/api/v9/users/{self.user_id}/profile"
                     "?with_mutual_guilds=false&with_mutual_friends_count=false"
                 )
                 code, data = _discord_api_get(url, self.active_token, self.super_props)
                 if code == 200 and isinstance(data, dict):
-                    out: list[dict[str, str]] = []
+                    out = []
                     for b in data.get("badges", []) or []:
                         if isinstance(b, dict) and b.get("id"):
                             out.append(
@@ -1788,9 +1895,11 @@ class SiloZoneWorker:
                                 }
                             )
                     self.profile_badges = out[:30]
+                    self._badges_backoff_until = 0.0
                     self.logger.ok("huy-hieu", f"Da dong bo {len(out)} huy hieu tu ho so Discord")
                 elif code == 429:
-                    self.logger.warn("huy-hieu", "Ho so Discord tra 429 - se thu lai sau")
+                    self._badges_backoff_until = time.time() + 1800.0
+                    self.logger.warn("huy-hieu", "Ho so Discord tra 429 - tam nghi 30 phut roi thu lai")
                 else:
                     self.logger.warn("huy-hieu", f"Khong lay duoc huy hieu (HTTP {code})")
             except Exception as exc:
