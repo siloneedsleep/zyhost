@@ -1234,6 +1234,7 @@ class SiloZoneWorker:
         self.stream_key = ""
         self.rtc_server_id = ""
         self.stream_connected = False
+        self._stream_created_at = 0.0
         self._rejoining_voice = False
         self._stream_recreate_attempts = 0
         self._presence_started_ms = int(time.time() * 1000)
@@ -1941,6 +1942,14 @@ class SiloZoneWorker:
             self.voice_connected = False
         if self.stream_conn and (self.stream_conn.closed or not self.stream_conn.running):
             self.stream_connected = False
+        if (
+            self.stream_connected
+            and self.stream_conn is None
+            and self._stream_created_at > 0
+            and (time.time() - self._stream_created_at) > 15.0
+        ):
+            self.logger.warn("stream", "Khong nhan duoc STREAM_SERVER_UPDATE — dat lai trang thai Go Live")
+            self.stream_connected = False
 
         if self.stream_connected and self.stream_key and self.ws and not self.ws.closed:
             try:
@@ -1953,6 +1962,31 @@ class SiloZoneWorker:
         elif self.config.auto_stream and self.config.channel_id and not self.voice_connected:
             self.logger.warn("watchdog", "Phat hien mat ket noi Voice — dang tu dong vao lai...")
             self._sync_stream_state()
+        elif (
+            self.config.auto_stream
+            and self.config.channel_id
+            and self.voice_connected
+            and not self.stream_connected
+            and self.ws
+            and not self.ws.closed
+        ):
+            self.logger.warn("watchdog", "Dang trong kenh thoai nhung chua bat Go Live — gui lai Opcode 18...")
+            try:
+                self.ws.send(
+                    json.dumps(
+                        {
+                            "op": 18,
+                            "d": {
+                                "type": "guild",
+                                "guild_id": self.guild_id,
+                                "channel_id": self.channel_id,
+                                "preferred_region": None,
+                            },
+                        }
+                    )
+                )
+            except Exception:
+                pass
 
     def _handle_dispatch(self, event_type: str | None, d: dict[str, Any]) -> None:
         if event_type == "READY":
@@ -2013,12 +2047,39 @@ class SiloZoneWorker:
                 else:
                     gmap.pop(vs_uid, None)
             if vs_uid == self.user_id:
-                if d.get("session_id"):
-                    self.voice_session_id = str(d["session_id"])
-                if vs_cid and vs_cid == self.channel_id:
+                vs_session = str(d.get("session_id") or "")
+                if vs_session:
+                    self.voice_session_id = vs_session
+                other_client_took_over = bool(
+                    vs_session and self.gateway_session_id and vs_session != self.gateway_session_id
+                )
+                if vs_cid and vs_cid == self.channel_id and not other_client_took_over:
                     self._rejoining_voice = False
-                elif not vs_cid and not self._rejoining_voice and (self.voice_connected or self.stream_connected):
-                    self.logger.warn("voice", "Bi ngat khoi kenh thoai — tam dung tinh gio va cho watchdog vao lai")
+                    if self.stream_connected and d.get("self_stream") is False:
+                        self.logger.warn(
+                            "stream",
+                            "Discord bao self_stream=False — tam dung tinh gio va cho watchdog bat lai Go Live",
+                        )
+                        self.stream_connected = False
+                        if self.stream_conn:
+                            self.stream_conn.close()
+                            self.stream_conn = None
+                elif not self._rejoining_voice and (self.voice_connected or self.stream_connected):
+                    if other_client_took_over:
+                        self.logger.warn(
+                            "voice",
+                            "Thiet bi Discord khac (PC/DT) dang chiem kenh thoai cung tai khoan — tam dung Go Live!",
+                        )
+                    elif vs_cid and vs_cid != self.channel_id:
+                        self.logger.warn(
+                            "voice",
+                            f"Tai khoan bi chuyen sang kenh thoai khac ({vs_cid}) — tam dung tinh gio va cho watchdog vao lai",
+                        )
+                    else:
+                        self.logger.warn(
+                            "voice",
+                            "Bi ngat khoi kenh thoai — tam dung tinh gio va cho watchdog vao lai",
+                        )
                     self.voice_connected = False
                     self.stream_connected = False
                     if self.stream_conn:
@@ -2091,6 +2152,7 @@ class SiloZoneWorker:
             self.stream_key = str(d.get("stream_key", ""))
             self.rtc_server_id = str(d.get("rtc_server_id", ""))
             self.stream_connected = True
+            self._stream_created_at = time.time()
             self._stream_recreate_attempts = 0
             viewer_ids = d.get("viewer_ids")
             if viewer_ids is not None:
