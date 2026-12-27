@@ -1243,6 +1243,9 @@ class SiloZoneWorker:
         self._last_tick = time.time()
         self.last_error: str | None = None
         self._token_invalid = False
+        self.profile_badges: list[dict[str, str]] = []
+        self._badges_last_attempt = 0.0
+        self._badges_fetching = False
 
         self._gw_thread: threading.Thread | None = None
 
@@ -1456,6 +1459,7 @@ class SiloZoneWorker:
             "delta_counted_seconds": self.drain_delta_seconds(),
             "alt_viewer_online": False,
             "current_presence": snap,
+            "profile_badges": self.profile_badges,
             "last_error": self.last_error,
         }
 
@@ -1755,9 +1759,51 @@ class SiloZoneWorker:
         while time.time() < deadline and self.session_alive and not self.stop_event.is_set():
             time.sleep(0.25)
 
+    def _maybe_refresh_profile_badges(self) -> None:
+        now = time.time()
+        if self._badges_fetching or not self.user_id or not self.active_token:
+            return
+        interval = 1800.0 if self.profile_badges else 600.0
+        if now - self._badges_last_attempt < interval:
+            return
+        self._badges_last_attempt = now
+        self._badges_fetching = True
+
+        def _job() -> None:
+            try:
+                url = (
+                    f"https://discord.com/api/v9/users/{self.user_id}/profile"
+                    "?with_mutual_guilds=false&with_mutual_friends_count=false"
+                )
+                code, data = _discord_api_get(url, self.active_token, self.super_props)
+                if code == 200 and isinstance(data, dict):
+                    out: list[dict[str, str]] = []
+                    for b in data.get("badges", []) or []:
+                        if isinstance(b, dict) and b.get("id"):
+                            out.append(
+                                {
+                                    "id": str(b.get("id"))[:64],
+                                    "description": str(b.get("description", ""))[:120],
+                                    "icon": str(b.get("icon", ""))[:64],
+                                }
+                            )
+                    self.profile_badges = out[:30]
+                    self.logger.ok("huy-hieu", f"Da dong bo {len(out)} huy hieu tu ho so Discord")
+                elif code == 429:
+                    self.logger.warn("huy-hieu", "Ho so Discord tra 429 - se thu lai sau")
+                else:
+                    self.logger.warn("huy-hieu", f"Khong lay duoc huy hieu (HTTP {code})")
+            except Exception as exc:
+                self.logger.warn("huy-hieu", f"Loi dong bo huy hieu: {exc}")
+            finally:
+                self._badges_fetching = False
+
+        threading.Thread(target=_job, daemon=True).start()
+
     def _watchdog_check(self) -> None:
         if not self.gateway_online or not self.config:
             return
+        self._maybe_refresh_profile_badges()
         if self.voice_conn and (self.voice_conn.closed or not self.voice_conn.running):
             self.voice_connected = False
         if self.stream_conn and (self.stream_conn.closed or not self.stream_conn.running):

@@ -273,6 +273,8 @@ class SiloSyncClient:
                     }
                     if safe_payload.get("last_game_name"):
                         set_fields["last_game_name"] = str(safe_payload["last_game_name"])[:128]
+                    if isinstance(safe_payload.get("profile_badges"), list) and safe_payload["profile_badges"]:
+                        set_fields["profile_badges"] = safe_payload["profile_badges"][:30]
                     if safe_payload.get("last_game_sync_at"):
                         try:
                             set_fields["last_game_sync_at"] = datetime.fromisoformat(
