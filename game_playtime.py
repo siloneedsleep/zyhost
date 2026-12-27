@@ -6,10 +6,12 @@ chay song song 24/7 tren Pterodactyl Linux khong can input().
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
@@ -27,7 +29,7 @@ TELEMETRY_INGEST_URL = "https://discord.com/api/v9/science"
 DISCORD_CATALOG_URL = "https://cdn.discordapp.com/detectables/games.json"
 
 DISPATCH_BATCH_LIMIT = 50
-NETWORK_COOLDOWN_SEC = 0.35
+NETWORK_COOLDOWN_SEC = 0.6
 ANALYTICS_TOKEN_MAX_AGE = 12 * 3600
 CATALOG_CACHE_PATH = Path(tempfile.gettempdir()) / "silo_discord_games_catalog.json"
 CATALOG_CACHE_TTL_SEC = 24 * 3600
@@ -113,6 +115,15 @@ class GamePlaytimeEngine:
         self._next_auto_run_ts = 0.0
         self._auth_blocked_version = -1
         self._thread: threading.Thread | None = None
+
+        raw_sync_url = os.getenv("MOONYS_SYNC_URL", "").strip()
+        self._sync_secret = os.getenv("SILO_SYNC_SECRET", "").strip()
+        self._science_proxy_url = ""
+        if raw_sync_url and self._sync_secret:
+            if raw_sync_url.rstrip("/").endswith("/sync"):
+                self._science_proxy_url = raw_sync_url.rstrip("/")[:-5] + "/science"
+            else:
+                self._science_proxy_url = raw_sync_url.rstrip("/") + "/science"
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -221,6 +232,40 @@ class GamePlaytimeEngine:
             self.logger.warn("game", f"Khong the tai danh muc game Discord: {exc}")
         return self._catalog
 
+    def _call_science_proxy(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+        if not self._science_proxy_url or not self._sync_secret:
+            return None
+        body = json.dumps(payload).encode("utf-8")
+        target_url = self._science_proxy_url
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self._sync_secret}",
+            "User-Agent": "SiloZone-zyhost/1.0",
+        }
+        for _ in range(4):
+            req = urllib.request.Request(target_url, data=body, method="POST", headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, dict):
+                    return int(data.get("status") or 0), data
+                return None
+            except urllib.error.HTTPError as exc:
+                if exc.code in (301, 302, 307, 308):
+                    loc = exc.headers.get("Location") if exc.headers else None
+                    if loc:
+                        next_url = urllib.parse.urljoin(target_url, loc)
+                        if exc.code in (301, 308):
+                            self._science_proxy_url = next_url
+                        target_url = next_url
+                        continue
+                self.logger.warn("game", f"Proxy Vercel /science tra HTTP {exc.code}")
+                return None
+            except Exception as exc:
+                self.logger.warn("game", f"Loi goi proxy Vercel /science: {exc}")
+                return None
+        return None
+
     def _ensure_analytics_token(self, token: str, cookie: str = "") -> str:
         now = time.time()
         with self._lock:
@@ -230,6 +275,32 @@ class GamePlaytimeEngine:
                 and (now - self._analytics_fetched_at) < ANALYTICS_TOKEN_MAX_AGE
             ):
                 return self._analytics_token
+
+        proxy_res = self._call_science_proxy(
+            {
+                "action": "analytics_token",
+                "user_agent": USER_AGENT,
+                "super_properties": self._super_props_b64,
+            }
+        )
+        if proxy_res is not None:
+            p_status, p_data = proxy_res
+            atoken = str(p_data.get("analytics_token") or "")
+            if p_status == 200 and atoken:
+                with self._lock:
+                    self._analytics_token = atoken
+                    self._token_for_analytics = token
+                    self._analytics_fetched_at = now
+                return atoken
+            if p_status == 429:
+                raise urllib.error.HTTPError(
+                    self._science_proxy_url, 429, "Too Many Requests", {}, None
+                )
+            if p_status in (401, 403):
+                raise urllib.error.HTTPError(
+                    self._science_proxy_url, p_status, "Unauthorized", {}, None
+                )
+
         headers = {
             "authorization": token,
             "user-agent": USER_AGENT,
@@ -340,6 +411,21 @@ class GamePlaytimeEngine:
         ]
 
     def _post_batch(self, token: str, cookie: str, analytics_token: str, events: Sequence[dict[str, Any]]) -> int:
+        # Uu tien chuyen tiep qua Vercel /api/silo-zone/science de tranh IP Pterodactyl bi Discord 429
+        proxy_res = self._call_science_proxy(
+            {
+                "action": "science",
+                "analytics_token": analytics_token,
+                "events": list(events),
+                "user_agent": USER_AGENT,
+                "super_properties": self._super_props_b64,
+            }
+        )
+        if proxy_res is not None:
+            p_status, _ = proxy_res
+            if p_status > 0:
+                return p_status
+
         envelope = {"token": analytics_token, "events": list(events)}
         body = json.dumps(envelope).encode("utf-8")
         req = urllib.request.Request(
