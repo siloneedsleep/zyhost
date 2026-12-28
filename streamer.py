@@ -1236,6 +1236,10 @@ class SiloZoneWorker:
         self.stream_connected = False
         self._stream_created_at = 0.0
         self._rejoining_voice = False
+        self._voice_join_attempts = 0
+        self._voice_next_retry_at = 0.0
+        self._stream_op18_attempts = 0
+        self._stream_op18_next_retry_at = 0.0
         self._stream_recreate_attempts = 0
         self._presence_started_ms = int(time.time() * 1000)
         self._presence_started_iso = datetime.now(timezone.utc).isoformat()
@@ -1588,6 +1592,10 @@ class SiloZoneWorker:
             or old_cfg.auto_stream != new_cfg.auto_stream
         )
         if target_changed:
+            self._voice_join_attempts = 0
+            self._voice_next_retry_at = 0.0
+            self._stream_op18_attempts = 0
+            self._stream_op18_next_retry_at = 0.0
             self._sync_stream_state()
 
     def _lookup_channel(self, channel_id: str) -> tuple[bool, str, str]:
@@ -1630,7 +1638,7 @@ class SiloZoneWorker:
             self.channel_cache[channel_id] = (gid, name)
         return bool(gid), gid, name
 
-    def _sync_stream_state(self) -> None:
+    def _sync_stream_state(self, *, force_reset: bool = False) -> None:
         cfg = self.config
         if not cfg or not self.ws or self.ws.closed or not self.gateway_online:
             return
@@ -1651,15 +1659,33 @@ class SiloZoneWorker:
         self.guild_id = gid
         self.channel_id = cfg.channel_id
         self.channel_name = cname
-        self.last_error = None
+        if self._voice_join_attempts == 0:
+            self.last_error = None
         self._refresh_channel_members_from_cache()
-        self._join_voice_channel()
+        self._join_voice_channel(force_reset=force_reset)
 
-    def _join_voice_channel(self) -> None:
+    def _join_voice_channel(self, *, force_reset: bool = False) -> None:
         if not self.ws or self.ws.closed or not self.guild_id or not self.channel_id:
             return
         try:
             self._rejoining_voice = True
+            if force_reset:
+                # Thoat khoi trang thai voice cu truoc khi vao lai de buoc Discord gui VOICE_SERVER_UPDATE moi
+                self.ws.send(
+                    json.dumps(
+                        {
+                            "op": 4,
+                            "d": {
+                                "guild_id": self.guild_id,
+                                "channel_id": None,
+                                "self_mute": False,
+                                "self_deaf": False,
+                                "self_video": False,
+                            },
+                        }
+                    )
+                )
+                time.sleep(0.6)
             self.ws.send(
                 json.dumps(
                     {
@@ -1711,6 +1737,10 @@ class SiloZoneWorker:
         self.stream_key = ""
         self.stream_connected = False
         self.voice_connected = False
+        self._voice_join_attempts = 0
+        self._voice_next_retry_at = 0.0
+        self._stream_op18_attempts = 0
+        self._stream_op18_next_retry_at = 0.0
         self.guild_id = ""
         self.channel_id = ""
         self.channel_name = ""
@@ -1978,8 +2008,34 @@ class SiloZoneWorker:
             state_txt = f"DANG LIVE ({v} nguoi trong phong)" if v > 0 else "TAM DUNG (0 nguoi trong phong)"
             self.logger.live("stream", f"{state_txt} · da tinh {_format_timer(self.counted_session_seconds)}")
         elif self.config.auto_stream and self.config.channel_id and not self.voice_connected:
-            self.logger.warn("watchdog", "Phat hien mat ket noi Voice — dang tu dong vao lai...")
-            self._sync_stream_state()
+            now_ts = time.time()
+            if now_ts < self._voice_next_retry_at:
+                return
+            self._voice_join_attempts += 1
+            if self._voice_join_attempts == 1:
+                delay = 15.0
+            elif self._voice_join_attempts == 2:
+                delay = 30.0
+            elif self._voice_join_attempts == 3:
+                delay = 60.0
+            else:
+                delay = 180.0
+            self._voice_next_retry_at = now_ts + delay
+            if self._voice_join_attempts <= 3:
+                self.logger.warn(
+                    "watchdog",
+                    f"Chua vao duoc kenh thoai (lan {self._voice_join_attempts}) — dang reset voice va thu lai...",
+                )
+            else:
+                self.last_error = (
+                    f"Discord khong phan hoi khi vao kenh #{self.channel_name or self.config.channel_id} "
+                    "(kiem tra quyen Connect / kenh bi khoa / day nguoi hoac thiet bi khac dang dung VC)."
+                )
+                self.logger.warn(
+                    "watchdog",
+                    f"Van chua vao duoc kenh #{self.channel_name or self.config.channel_id} — se thu lai sau {int(delay)}s.",
+                )
+            self._sync_stream_state(force_reset=True)
         elif (
             self.config.auto_stream
             and self.config.channel_id
@@ -1988,7 +2044,16 @@ class SiloZoneWorker:
             and self.ws
             and not self.ws.closed
         ):
-            self.logger.warn("watchdog", "Dang trong kenh thoai nhung chua bat Go Live — gui lai Opcode 18...")
+            now_ts = time.time()
+            if now_ts < self._stream_op18_next_retry_at:
+                return
+            self._stream_op18_attempts += 1
+            op18_delay = 15.0 if self._stream_op18_attempts <= 2 else (60.0 if self._stream_op18_attempts == 3 else 180.0)
+            self._stream_op18_next_retry_at = now_ts + op18_delay
+            self.logger.warn(
+                "watchdog",
+                f"Dang trong kenh thoai nhung chua bat Go Live (lan {self._stream_op18_attempts}) — gui lai Opcode 18...",
+            )
             try:
                 self.ws.send(
                     json.dumps(
@@ -2030,6 +2095,10 @@ class SiloZoneWorker:
                         pass
             self._ingest_guild_voice_states(d.get("guilds", []))
             self.logger.ok("xac-thuc", f"Gateway READY: {self.display_name} ({self.user_tag})")
+            self._voice_join_attempts = 0
+            self._voice_next_retry_at = 0.0
+            self._stream_op18_attempts = 0
+            self._stream_op18_next_retry_at = 0.0
             self.send_presence_update()
             if self.config and self.config.auto_stream and self.config.channel_id:
                 self._sync_stream_state()
@@ -2149,6 +2218,9 @@ class SiloZoneWorker:
                 self.voice_conn.send_speaking(False)
                 self.voice_conn.start_silence_pump()
                 self.voice_connected = True
+                self._voice_join_attempts = 0
+                self._voice_next_retry_at = 0.0
+                self.last_error = None
                 time.sleep(0.5)
                 if self.ws and not self.ws.closed:
                     self.ws.send(
@@ -2172,6 +2244,8 @@ class SiloZoneWorker:
             self.stream_connected = True
             self._stream_created_at = time.time()
             self._stream_recreate_attempts = 0
+            self._stream_op18_attempts = 0
+            self._stream_op18_next_retry_at = 0.0
             viewer_ids = d.get("viewer_ids")
             if viewer_ids is not None:
                 self.stream_viewer_ids = {str(u) for u in viewer_ids if str(u) != self.user_id}
