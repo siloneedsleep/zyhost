@@ -59,6 +59,7 @@ class SiloConfig:
     presence_small_image: str = ""
     presence_application_id: str = ""
     presence_stream_url: str = ""
+    presence_start_offset_seconds: int = 0
     presence_buttons: list[dict[str, str]] = field(default_factory=list)
     updated_at: str = ""
 
@@ -78,6 +79,7 @@ class SiloConfig:
             self.presence_small_image,
             self.presence_application_id,
             self.presence_stream_url,
+            self.presence_start_offset_seconds,
             btns,
         )
 
@@ -247,6 +249,10 @@ class SiloSyncClient:
             presence_small_image=str(doc.get("presence_small_image", "") or "")[:512],
             presence_application_id=str(doc.get("presence_application_id", "") or "")[:32],
             presence_stream_url=str(doc.get("presence_stream_url", "") or "")[:256],
+            presence_start_offset_seconds=max(
+                -1,
+                min(315_360_000, int(doc.get("presence_start_offset_seconds", 0) or 0)),
+            ),
             presence_buttons=buttons,
             updated_at=updated_str,
         )

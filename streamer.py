@@ -1359,6 +1359,12 @@ class SiloZoneWorker:
             self.logger.warn("presence", f"Khong the proxy anh/GIF qua external-assets: {exc}")
         return ""
 
+    def _effective_presence_start_ms(self, cfg: SiloConfig | None) -> int | None:
+        offset = int(cfg.presence_start_offset_seconds) if cfg else 0
+        if offset < 0:
+            return None
+        return max(1000, self._presence_started_ms - offset * 1000)
+
     def build_gateway_presence(self, cfg: SiloConfig | None) -> dict[str, Any]:
         if not cfg:
             return {"status": "online", "since": 0, "activities": [], "afk": False}
@@ -1377,8 +1383,10 @@ class SiloZoneWorker:
             act: dict[str, Any] = {
                 "name": (cfg.presence_name or "Moonys Hub").strip()[:128],
                 "type": atype,
-                "timestamps": {"start": self._presence_started_ms},
             }
+            start_ms = self._effective_presence_start_ms(cfg)
+            if start_ms is not None:
+                act["timestamps"] = {"start": start_ms}
             if cfg.presence_application_id and cfg.presence_application_id.isdigit():
                 act["application_id"] = cfg.presence_application_id
             if cfg.presence_details.strip():
@@ -1498,6 +1506,12 @@ class SiloZoneWorker:
     def build_status_payload(self, is_online_override: bool | None = None) -> dict[str, Any]:
         cfg = self.config
         online = self.gateway_online if is_online_override is None else is_online_override
+        eff_start_ms = self._effective_presence_start_ms(cfg) if online else None
+        eff_started_iso = (
+            datetime.fromtimestamp(eff_start_ms / 1000.0, tz=timezone.utc).isoformat()
+            if eff_start_ms is not None
+            else None
+        )
         snap = {
             "presence_enabled": cfg.presence_enabled if cfg else True,
             "presence_status": cfg.presence_status if cfg else "online",
@@ -1509,6 +1523,7 @@ class SiloZoneWorker:
             "presence_small_image": cfg.presence_small_image if cfg else "",
             "presence_application_id": cfg.presence_application_id if cfg else "",
             "presence_stream_url": cfg.presence_stream_url if cfg else "",
+            "presence_start_offset_seconds": cfg.presence_start_offset_seconds if cfg else 0,
             "presence_buttons": cfg.presence_buttons if cfg else [],
             "user_id": self.user_id or None,
             "user_tag": self.user_tag or None,
@@ -1516,7 +1531,7 @@ class SiloZoneWorker:
             "avatar_url": self.avatar_url,
             "channel_id": self.channel_id or (cfg.channel_id if cfg else None),
             "channel_name": self.channel_name or None,
-            "started_at": self._presence_started_iso if online else None,
+            "started_at": eff_started_iso,
         }
         return {
             "is_online": online,
@@ -1561,6 +1576,9 @@ class SiloZoneWorker:
 
         # Hot-reload Custom Presence (0ms gian doan stream)
         if old_cfg is None or old_cfg.presence_signature() != new_cfg.presence_signature():
+            if old_cfg is not None and old_cfg.presence_start_offset_seconds != new_cfg.presence_start_offset_seconds:
+                self._presence_started_ms = int(time.time() * 1000)
+                self._presence_started_iso = datetime.now(timezone.utc).isoformat()
             self.send_presence_update()
 
         # Hot-reload stream target / auto_stream
