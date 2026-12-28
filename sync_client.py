@@ -37,6 +37,7 @@ class SiloConfig:
     config_version: int = 0
     channel_id: str = ""
     auto_stream: bool = True
+    auto_stop_on_max_badge: bool = True
     alt_viewer_enabled: bool = False
     discord_token: str = ""
     alt_token: str = ""
@@ -82,6 +83,49 @@ class SiloConfig:
             self.presence_start_offset_seconds,
             btns,
         )
+
+
+def _detect_max_badge_completion(
+    total_stream_hours: float,
+    total_game_hours: float,
+    profile_badges: Any = None,
+) -> tuple[bool, bool]:
+    import re
+
+    stream_maxed = float(total_stream_hours or 0.0) >= 5000.0
+    game_maxed = float(total_game_hours or 0.0) >= 5000.0
+
+    if isinstance(profile_badges, list):
+        for badge in profile_badges:
+            if not isinstance(badge, dict):
+                continue
+            bid = str(badge.get("id") or "").lower()
+            desc = str(badge.get("description") or "").lower()
+            combined = f"{bid} {desc}"
+
+            if not stream_maxed and (
+                "phenomenon" in combined
+                or re.search(r"\b(stream|go_live|golive)[_-]?badge[_-]?10\b", bid)
+                or (
+                    re.search(r"\b(stream|go live|phát trực tiếp|phat truc tiep)\b", combined)
+                    and re.search(r"(5[.,]?000|tier\s*10|cấp\s*10|cap\s*10)", combined)
+                )
+            ):
+                stream_maxed = True
+
+            if not game_maxed and (
+                "bất diệt" in combined
+                or "bat diet" in combined
+                or "immortal" in combined
+                or re.search(r"\b(game[_-]?playtime|playtime)[_-]?(badge[_-]?)?10\b", bid)
+                or (
+                    re.search(r"(playtime|thời gian chơi|thoi gian choi|game)", combined)
+                    and re.search(r"(5[.,]?000|tier\s*10|cấp\s*10|cap\s*10)", combined)
+                )
+            ):
+                game_maxed = True
+
+    return stream_maxed, game_maxed
 
 
 def _extract_snowflake(raw: str) -> str:
@@ -207,6 +251,7 @@ class SiloSyncClient:
             config_version=ver_val,
             channel_id=_extract_snowflake(raw_cid),
             auto_stream=bool(doc.get("auto_stream", True)),
+            auto_stop_on_max_badge=bool(doc.get("auto_stop_on_max_badge", True)),
             alt_viewer_enabled=bool(doc.get("alt_viewer_enabled", False)),
             discord_token=self._decrypt_optional(
                 doc.get("discord_token_enc"),
@@ -558,11 +603,63 @@ class SiloSyncClient:
                             cdoc, is_owner=(uid == SILO_DEFAULT_OWNER_ID)
                         )
                         parsed.user_id = uid
-                        cfg_map[uid] = parsed
-                        stdoc = statuses.find_one({"_id": uid}, {"total_stream_hours": 1})
-                        hours_map[uid] = round(
+                        stdoc = statuses.find_one(
+                            {"_id": uid},
+                            {
+                                "total_stream_hours": 1,
+                                "total_game_hours": 1,
+                                "profile_badges": 1,
+                            },
+                        )
+                        stream_h = round(
                             float((stdoc or {}).get("total_stream_hours", 0.0) or 0.0), 3
                         )
+                        game_h = round(
+                            float((stdoc or {}).get("total_game_hours", 0.0) or 0.0), 3
+                        )
+
+                        if parsed.auto_stop_on_max_badge and (
+                            parsed.auto_stream or parsed.game_playtime_enabled
+                        ):
+                            stream_maxed, game_maxed = _detect_max_badge_completion(
+                                stream_h,
+                                game_h,
+                                (stdoc or {}).get("profile_badges"),
+                            )
+                            cfg_patch: dict[str, Any] = {}
+                            st_patch: dict[str, Any] = {}
+                            if stream_maxed and parsed.auto_stream:
+                                cfg_patch["auto_stream"] = False
+                                parsed.auto_stream = False
+                                st_patch["last_error"] = (
+                                    "Da dat Full Huy hieu Stream (Cap 10 · 5.000h) — tu dong tat Auto Stream de bao ve tai khoan."
+                                )
+                                self.logger.ok(
+                                    "bao-ve",
+                                    f"[{uid}] Da dat Full Huy hieu Stream (5.000h) — tu dong tat Auto Stream!",
+                                )
+                            if game_maxed and parsed.game_playtime_enabled:
+                                cfg_patch["game_playtime_enabled"] = False
+                                parsed.game_playtime_enabled = False
+                                st_patch["last_game_error"] = (
+                                    "Da dat Full Huy hieu Thoi gian choi (Cap 10 · 5.000h) — tu dong tat cay game de bao ve tai khoan."
+                                )
+                                self.logger.ok(
+                                    "bao-ve",
+                                    f"[{uid}] Da dat Full Huy hieu Game Playtime (5.000h) — tu dong tat cay game!",
+                                )
+                            if cfg_patch:
+                                parsed.config_version += 1
+                                cfg_patch["config_version"] = parsed.config_version
+                                cfg_patch["updated_at"] = now
+                                configs.update_one(
+                                    {"_id": uid}, {"$set": cfg_patch}, upsert=True
+                                )
+                                if st_patch:
+                                    statuses.update_one({"_id": uid}, {"$set": st_patch})
+
+                        cfg_map[uid] = parsed
+                        hours_map[uid] = stream_h
                     self._mongo_fail_count = 0
                     return cfg_map, hours_map, "mongodb"
             except Exception as exc:
