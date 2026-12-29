@@ -549,7 +549,7 @@ class VoiceKeeperWorker:
 
         elif event_type == "READY_SUPPLEMENTAL":
             self._ingest_guilds(d.get("guilds", []))
-            if not self.voice_connected and self._target_channel_id():
+            if not self.voice_connected and not self._rejoining_voice and self._target_channel_id():
                 self._sync_voice_state()
             elif self.voice_connected:
                 self._ensure_op20_watch(force=False)
