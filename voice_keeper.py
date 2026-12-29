@@ -139,6 +139,20 @@ class VoiceKeeperWorker:
                 self.last_error = None
             return
 
+        # Chong 2 phien voice cua CUNG 1 tai khoan tu da nhau (4006 Session is no longer valid)
+        main_uid = _user_id_from_token(new_cfg.discord_token) if new_cfg.discord_token else ""
+        vk_uid = _user_id_from_token(new_cfg.voice_keeper_token)
+        if main_uid and vk_uid and main_uid == vk_uid and new_cfg.auto_stream and new_cfg.channel_id:
+            if self.session_alive or self.active_token:
+                self._stop_gateway_session(leave_vc=True)
+                self.active_token = ""
+            self.last_error = (
+                "Token Giu Voice dang trung voi Main Token (cung 1 tai khoan) trong khi Auto Stream dang bat. "
+                "Hay dien token 1 acc phu khac, hoac tat Auto Stream neu chi muon giu voice cho acc nay."
+            )
+            self.logger.warn("giu-voice", self.last_error)
+            return
+
         token_changed = new_cfg.voice_keeper_token != self.active_token
         if token_changed:
             self.logger.info(
