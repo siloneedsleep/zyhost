@@ -1254,6 +1254,9 @@ class SiloZoneWorker:
         self.rtc_server_id = ""
         self.stream_connected = False
         self._stream_created_at = 0.0
+        self._stream_connecting_at = 0.0
+        self._stream_rtc_endpoint = ""
+        self._stream_rtc_token = ""
         self._rejoining_voice = False
         self._voice_join_attempts = 0
         self._voice_next_retry_at = 0.0
@@ -1764,6 +1767,10 @@ class SiloZoneWorker:
         self.stream_key = ""
         self._notify_stream_key("")
         self.stream_connected = False
+        self._stream_created_at = 0.0
+        self._stream_connecting_at = 0.0
+        self._stream_rtc_endpoint = ""
+        self._stream_rtc_token = ""
         self.voice_connected = False
         self._voice_join_attempts = 0
         self._voice_next_retry_at = 0.0
@@ -2016,22 +2023,27 @@ class SiloZoneWorker:
         self._maybe_refresh_profile_badges()
         if self.voice_conn and (self.voice_conn.closed or not self.voice_conn.running):
             self.voice_connected = False
-        if self.stream_conn and (self.stream_conn.closed or not self.stream_conn.running):
-            self.stream_connected = False
+        if self.stream_conn:
+            stream_still_handshaking = (
+                not self.stream_conn.closed
+                and not self.stream_conn.running
+                and self._stream_connecting_at > 0
+                and (time.time() - self._stream_connecting_at) < 20.0
+            )
+            if self.stream_conn.closed or (not self.stream_conn.running and not stream_still_handshaking):
+                self.stream_connected = False
+                self._stream_rtc_endpoint = ""
+                self._stream_rtc_token = ""
         if (
             self.stream_connected
             and self.stream_conn is None
             and self._stream_created_at > 0
-            and (time.time() - self._stream_created_at) > 15.0
+            and (time.time() - self._stream_created_at) > 20.0
         ):
             self.logger.warn("stream", "Khong nhan duoc STREAM_SERVER_UPDATE — dat lai trang thai Go Live")
             self.stream_connected = False
 
         if self.stream_connected and self.stream_key and self.ws and not self.ws.closed:
-            try:
-                self.ws.send(json.dumps({"op": 22, "d": {"stream_key": self.stream_key, "paused": False}}))
-            except Exception:
-                pass
             v = self.get_viewer_count()
             state_txt = f"DANG LIVE ({v} nguoi trong phong)" if v > 0 else "TAM DUNG (0 nguoi trong phong)"
             self.logger.live("stream", f"{state_txt} · da tinh {_format_timer(self.counted_session_seconds)}")
@@ -2170,12 +2182,18 @@ class SiloZoneWorker:
                 )
                 if vs_cid and vs_cid == self.channel_id and not other_client_took_over:
                     self._rejoining_voice = False
-                    if self.stream_connected and d.get("self_stream") is False:
+                    if (
+                        self.stream_connected
+                        and d.get("self_stream") is False
+                        and (time.time() - self._stream_created_at) > 10.0
+                    ):
                         self.logger.warn(
                             "stream",
                             "Discord bao self_stream=False — tam dung tinh gio va cho watchdog bat lai Go Live",
                         )
                         self.stream_connected = False
+                        self._stream_rtc_endpoint = ""
+                        self._stream_rtc_token = ""
                         if self.stream_conn:
                             self.stream_conn.close()
                             self.stream_conn = None
@@ -2267,7 +2285,10 @@ class SiloZoneWorker:
                     self.logger.info("stream", "Da gui Opcode 18 STREAM_CREATE")
 
         elif event_type == "STREAM_CREATE":
-            self.stream_key = str(d.get("stream_key", ""))
+            s_key = str(d.get("stream_key", ""))
+            if self.user_id and s_key and not s_key.endswith(f":{self.user_id}"):
+                return
+            self.stream_key = s_key
             self.rtc_server_id = str(d.get("rtc_server_id", ""))
             self.stream_connected = True
             self._stream_created_at = time.time()
@@ -2283,6 +2304,9 @@ class SiloZoneWorker:
             self.logger.live("stream", f"Go Live da bat! key={self.stream_key}")
 
         elif event_type == "STREAM_UPDATE":
+            s_key = str(d.get("stream_key", ""))
+            if self.stream_key and s_key and s_key != self.stream_key:
+                return
             viewer_ids = d.get("viewer_ids")
             if viewer_ids is not None:
                 self.stream_viewer_ids = {str(u) for u in viewer_ids if str(u) != self.user_id}
@@ -2293,9 +2317,21 @@ class SiloZoneWorker:
             s_key = str(d.get("stream_key") or self.stream_key)
             if not endpoint or not token:
                 return
+            if self.user_id and s_key and not s_key.endswith(f":{self.user_id}"):
+                return
+            if (
+                self.stream_conn
+                and not self.stream_conn.closed
+                and endpoint == self._stream_rtc_endpoint
+                and token == self._stream_rtc_token
+            ):
+                return
             if self.stream_conn:
                 self.stream_conn.close()
             target_server = self.rtc_server_id or str(d.get("rtc_server_id") or d.get("guild_id") or self.guild_id)
+            self._stream_connecting_at = time.time()
+            self._stream_rtc_endpoint = endpoint
+            self._stream_rtc_token = token
             self.stream_conn = VoiceConnection(
                 endpoint=endpoint,
                 server_id=target_server,
@@ -2359,7 +2395,15 @@ class SiloZoneWorker:
             threading.Thread(target=_connect_rtc, daemon=True).start()
 
         elif event_type == "STREAM_DELETE":
+            del_key = str(d.get("stream_key", ""))
+            if self.stream_key and del_key and del_key != self.stream_key:
+                return
+            if self.user_id and del_key and not del_key.endswith(f":{self.user_id}"):
+                return
             self.stream_connected = False
+            self._stream_connecting_at = 0.0
+            self._stream_rtc_endpoint = ""
+            self._stream_rtc_token = ""
             self._notify_stream_key("")
             if self.stream_conn:
                 self.stream_conn.close()
@@ -2372,12 +2416,18 @@ class SiloZoneWorker:
                 and not self.stop_event.is_set()
             ):
                 self._stream_recreate_attempts += 1
-                delay = min(30, 3 * self._stream_recreate_attempts)
+                delay = min(30, 4 * self._stream_recreate_attempts)
                 self.logger.warn("stream", f"Stream bi dong — tao lai Go Live sau {delay}s...")
 
                 def _recreate() -> None:
                     self._sleep_interruptible(delay)
-                    if self.session_alive and self.ws and not self.ws.closed and self.voice_connected:
+                    if (
+                        self.session_alive
+                        and self.ws
+                        and not self.ws.closed
+                        and self.voice_connected
+                        and not self.stream_connected
+                    ):
                         try:
                             self.ws.send(
                                 json.dumps(

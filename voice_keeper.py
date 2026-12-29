@@ -483,11 +483,18 @@ class VoiceKeeperWorker:
             self.voice_connected = False
             self._watching_stream = False
 
-        if self.stream_watch_conn and (
-            self.stream_watch_conn.closed or not self.stream_watch_conn.running
-        ):
-            self._close_stream_watch_conn()
-            self._watching_stream = False
+        if self.stream_watch_conn:
+            watch_handshaking = (
+                not self.stream_watch_conn.closed
+                and not self.stream_watch_conn.running
+                and self._last_op20_attempt_at > 0
+                and (time.time() - self._last_op20_attempt_at) < 20.0
+            )
+            if self.stream_watch_conn.closed or (
+                not self.stream_watch_conn.running and not watch_handshaking
+            ):
+                self._close_stream_watch_conn()
+                self._watching_stream = False
 
         target_cid = self._target_channel_id()
         if not target_cid:
