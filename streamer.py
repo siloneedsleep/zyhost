@@ -885,11 +885,19 @@ class VoiceConnection:
             identify_d["video"] = True
             if not self.is_viewer:
                 identify_d["streams"] = [{"type": "screen", "rid": "100", "quality": 100}]
-        self.ws.send(json.dumps({"op": 0, "d": identify_d}))
+        try:
+            if self.closed or not self.ws or self.ws.closed:
+                return False
+            self.ws.send(json.dumps({"op": 0, "d": identify_d}))
+        except Exception as exc:
+            if not self.closed:
+                self.logger.warn(self.label, f"Loi gui Identify voice WS: {exc}")
+            return False
 
         msg = self._recv_op(2, timeout=10)
         if not msg:
-            self.logger.err(self.label, "Khong nhan duoc Ready tu voice server")
+            if not self.closed:
+                self.logger.err(self.label, "Khong nhan duoc Ready tu voice server")
             return False
 
         d = msg.get("d", {})
@@ -947,35 +955,43 @@ class VoiceConnection:
                 ]
             )
 
-        self.ws.send(
-            json.dumps(
-                {
-                    "op": 1,
-                    "d": {
-                        "protocol": "udp",
-                        "data": {
-                            "address": self.external_ip,
-                            "port": self.external_port,
-                            "mode": self.encryption_mode,
+        try:
+            if self.closed or not self.ws or self.ws.closed:
+                return False
+            self.ws.send(
+                json.dumps(
+                    {
+                        "op": 1,
+                        "d": {
+                            "protocol": "udp",
+                            "data": {
+                                "address": self.external_ip,
+                                "port": self.external_port,
+                                "mode": self.encryption_mode,
+                            },
+                            "codecs": codecs,
                         },
-                        "codecs": codecs,
-                    },
-                }
+                    }
+                )
             )
-        )
+        except Exception as exc:
+            if not self.closed:
+                self.logger.warn(self.label, f"Loi gui Select Protocol voice WS: {exc}")
+            return False
 
         msg = self._recv_op(4, timeout=10)
-        if msg:
-            sd = msg.get("d", {})
-            self.secret_key = bytes(sd.get("secret_key", []))
-            self.encryption_mode = sd.get("mode", self.encryption_mode)
-            self.dave_protocol_version = sd.get("dave_protocol_version", 0)
-            self.logger.ok(
-                self.label,
-                f"San sang v{self.voice_version} (mode={self.encryption_mode}, dave={self.dave_protocol_version})",
-            )
-            if HAS_DAVE:
-                self._init_dave()
+        if not msg:
+            return False
+        sd = msg.get("d", {})
+        self.secret_key = bytes(sd.get("secret_key", []))
+        self.encryption_mode = sd.get("mode", self.encryption_mode)
+        self.dave_protocol_version = sd.get("dave_protocol_version", 0)
+        self.logger.ok(
+            self.label,
+            f"San sang v{self.voice_version} (mode={self.encryption_mode}, dave={self.dave_protocol_version})",
+        )
+        if HAS_DAVE:
+            self._init_dave()
         self.running = True
         return True
 
@@ -2293,44 +2309,52 @@ class SiloZoneWorker:
                 channel_id=self.channel_id,
             )
 
+            sc = self.stream_conn
+
             def _connect_rtc() -> None:
-                sc = self.stream_conn
-                if not sc or not sc.connect():
-                    return
-                sc.start_heartbeat()
-                if sc.ws and not sc.ws.closed:
-                    sc.ws.send(
-                        json.dumps(
-                            {
-                                "op": 12,
-                                "d": {
-                                    "audio_ssrc": sc.ssrc,
-                                    "video_ssrc": sc.video_ssrc,
-                                    "rtx_ssrc": sc.rtx_ssrc,
-                                    "streams": [
-                                        {
-                                            "type": "video",
-                                            "rid": "100",
-                                            "ssrc": sc.video_ssrc,
-                                            "rtx_ssrc": sc.rtx_ssrc,
-                                            "active": True,
-                                            "quality": 100,
-                                            "max_bitrate": 2500000,
-                                            "max_framerate": _env_int("STREAM_FPS", 24, 10, 60),
-                                            "max_resolution": {
-                                                "type": "fixed",
-                                                "width": _env_int("STREAM_WIDTH", 848, 320, 1920),
-                                                "height": _env_int("STREAM_HEIGHT", 480, 240, 1080),
-                                            },
-                                        }
-                                    ],
-                                },
-                            }
+                try:
+                    if not sc or sc.closed or not sc.connect():
+                        return
+                    if sc is not self.stream_conn or sc.closed:
+                        sc.close()
+                        return
+                    sc.start_heartbeat()
+                    if sc.ws and not sc.ws.closed:
+                        sc.ws.send(
+                            json.dumps(
+                                {
+                                    "op": 12,
+                                    "d": {
+                                        "audio_ssrc": sc.ssrc,
+                                        "video_ssrc": sc.video_ssrc,
+                                        "rtx_ssrc": sc.rtx_ssrc,
+                                        "streams": [
+                                            {
+                                                "type": "video",
+                                                "rid": "100",
+                                                "ssrc": sc.video_ssrc,
+                                                "rtx_ssrc": sc.rtx_ssrc,
+                                                "active": True,
+                                                "quality": 100,
+                                                "max_bitrate": 2500000,
+                                                "max_framerate": _env_int("STREAM_FPS", 24, 10, 60),
+                                                "max_resolution": {
+                                                    "type": "fixed",
+                                                    "width": _env_int("STREAM_WIDTH", 848, 320, 1920),
+                                                    "height": _env_int("STREAM_HEIGHT", 480, 240, 1080),
+                                                },
+                                            }
+                                        ],
+                                    },
+                                }
+                            )
                         )
-                    )
-                    sc.send_speaking(True)
-                if not sc.start_media_stream(self.video_path):
-                    sc.start_silence_pump()
+                        sc.send_speaking(True)
+                    if not sc.start_media_stream(self.video_path):
+                        sc.start_silence_pump()
+                except Exception as exc:
+                    if not sc or not sc.closed:
+                        self.logger.warn("stream-rtc", f"Ket noi Stream RTC bi gian doan: {exc}")
 
             threading.Thread(target=_connect_rtc, daemon=True).start()
 

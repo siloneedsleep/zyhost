@@ -698,14 +698,21 @@ class VoiceKeeperWorker:
             self.stream_watch_conn = sc
 
             def _connect_viewer_rtc() -> None:
-                if not sc.connect():
-                    return
-                sc.start_heartbeat()
-                self._watching_stream = True
-                self.logger.ok(
-                    "giu-voice",
-                    f"Da ket noi Stream RTC viewer (Op 20) cho {self.user_tag or 'acc'}",
-                )
+                try:
+                    if sc.closed or not sc.connect():
+                        return
+                    if sc is not self.stream_watch_conn or sc.closed:
+                        sc.close()
+                        return
+                    sc.start_heartbeat()
+                    self._watching_stream = True
+                    self.logger.ok(
+                        "giu-voice",
+                        f"Da ket noi Stream RTC viewer (Op 20) cho {self.user_tag or 'acc'}",
+                    )
+                except Exception as exc:
+                    if not sc.closed:
+                        self.logger.warn("giu-voice", f"Ket noi Stream RTC viewer bi gian doan: {exc}")
 
             threading.Thread(target=_connect_viewer_rtc, daemon=True).start()
 
