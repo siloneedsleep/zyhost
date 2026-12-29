@@ -13,7 +13,6 @@ from streamer import (
     GATEWAY_URL,
     MiniWebSocket,
     VoiceConnection,
-    _discord_api_get,
     _user_id_from_token,
     build_super_props,
 )
@@ -23,9 +22,15 @@ from sync_client import SiloConfig
 class VoiceKeeperWorker:
     """Giu 1 tai khoan Discord trong kenh thoai 24/7 voi Voice RTC + tu dong mo Opcode 20."""
 
-    def __init__(self, logger: ConsoleLogger, account_uid: str = "") -> None:
+    def __init__(
+        self,
+        logger: ConsoleLogger,
+        account_uid: str = "",
+        channel_cache_provider: dict[str, tuple[str, str]] | None = None,
+    ) -> None:
         self.logger = logger
         self.account_uid = str(account_uid or "").strip()
+        self._shared_channel_cache = channel_cache_provider
         self.super_props, self.props_dict = build_super_props()
 
         self._lock = threading.RLock()
@@ -288,20 +293,13 @@ class VoiceKeeperWorker:
         cached = self.channel_cache.get(channel_id)
         if cached:
             return True, cached[0], cached[1]
-        code, data = _discord_api_get(
-            f"https://discord.com/api/v9/channels/{channel_id}",
-            self.active_token,
-            self.super_props,
-        )
-        if code != 200 or not isinstance(data, dict):
-            return False, "", ""
-        if data.get("type") not in (2, 13):
-            return False, "", ""
-        gid = str(data.get("guild_id") or "")
-        name = str(data.get("name") or "voice")
-        if gid:
-            self.channel_cache[channel_id] = (gid, name)
-        return bool(gid), gid, name
+        if self._shared_channel_cache is not None:
+            shared = self._shared_channel_cache.get(channel_id)
+            if shared:
+                self.channel_cache[channel_id] = shared
+                return True, shared[0], shared[1]
+        # Khong goi REST /api/v9/channels truc tiep tu IP VPS de tranh Discord reset token acc phu
+        return False, "", ""
 
     def _ingest_guilds(self, guilds: list[dict[str, Any]]) -> None:
         if not isinstance(guilds, list):
@@ -526,20 +524,9 @@ class VoiceKeeperWorker:
             self._sync_voice_state(force_reset=True)
             return
 
-        # Dang trong kenh thoai -> duy tri Opcode 20 STREAM_WATCH
-        if self.config.voice_keeper_op20_enabled:
-            if not self._watching_stream:
-                self._ensure_op20_watch(force=False)
-            elif self._watched_key and self.ws and not self.ws.closed:
-                now_ts = time.time()
-                if now_ts - self._last_stream_ping_at >= 45.0:
-                    self._last_stream_ping_at = now_ts
-                    try:
-                        self.ws.send(
-                            json.dumps({"op": 21, "d": {"stream_key": self._watched_key}})
-                        )
-                    except Exception:
-                        pass
+        # Dang trong kenh thoai -> duy tri Opcode 20 STREAM_WATCH (khong spam op 21)
+        if self.config.voice_keeper_op20_enabled and not self._watching_stream:
+            self._ensure_op20_watch(force=False)
 
     def _handle_dispatch(self, event_type: str | None, d: dict[str, Any]) -> None:
         if event_type == "READY":
@@ -559,6 +546,7 @@ class VoiceKeeperWorker:
             )
             self._voice_join_attempts = 0
             self._voice_next_retry_at = 0.0
+            self._sleep_interruptible(random.uniform(1.8, 3.2))
             self._sync_voice_state()
 
         elif event_type == "READY_SUPPLEMENTAL":
@@ -663,7 +651,7 @@ class VoiceKeeperWorker:
                     "giu-voice",
                     f"Da bat tay Voice RTC thanh cong tai #{self.channel_name} ({self.user_tag or 'acc'})",
                 )
-                time.sleep(0.8)
+                self._sleep_interruptible(random.uniform(1.5, 2.5))
                 self._ensure_op20_watch(force=True)
             else:
                 self.logger.warn("giu-voice", "Bat tay Voice RTC that bai, watchdog se thu lai...")

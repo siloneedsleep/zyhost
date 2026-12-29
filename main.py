@@ -161,7 +161,11 @@ def main() -> int:
                         if slot is None:
                             worker = SiloZoneWorker(logger, video_path=video_path, account_uid=uid)
                             game_engine = GamePlaytimeEngine(logger, user_id=uid)
-                            voice_keeper = VoiceKeeperWorker(logger, account_uid=uid)
+                            voice_keeper = VoiceKeeperWorker(
+                                logger,
+                                account_uid=uid,
+                                channel_cache_provider=worker.channel_cache,
+                            )
                             worker.on_analytics_token = game_engine.set_gateway_analytics_token
                             worker.on_stream_key_change = voice_keeper.set_external_stream_key
                             game_engine.start()
