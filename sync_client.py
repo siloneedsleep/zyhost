@@ -1,4 +1,4 @@
-﻿"""Dong bo cau hinh & trang thai Silo Zone qua MongoDB chung va/hoac API Moonys."""
+"""Dong bo cau hinh & trang thai Silo Zone qua MongoDB chung va/hoac API Moonys."""
 from __future__ import annotations
 
 import json
@@ -42,6 +42,12 @@ class SiloConfig:
     discord_token: str = ""
     alt_token: str = ""
     cf_cookie: str = ""
+    voice_keeper_enabled: bool = False
+    voice_keeper_channel_id: str = ""
+    voice_keeper_self_mute: bool = True
+    voice_keeper_self_deaf: bool = False
+    voice_keeper_op20_enabled: bool = True
+    voice_keeper_token: str = ""
     game_playtime_enabled: bool = False
     game_interval_minutes: int = 15
     game_batch_count: int = 1
@@ -236,15 +242,31 @@ class SiloSyncClient:
         fallback_cid = os.getenv("STREAM_CHANNEL_ID", "") if is_owner else ""
         fallback_tok = os.getenv("DISCORD_TOKEN", "") if is_owner else ""
         fallback_alt = os.getenv("ALT_DISCORD_TOKEN", "") if is_owner else ""
+        fallback_vk_tok = (
+            os.getenv("VOICE_KEEPER_TOKEN", "") or os.getenv("ALT_DISCORD_TOKEN", "")
+        ) if is_owner else ""
+        fallback_vk_cid = os.getenv("VOICE_KEEPER_CHANNEL_ID", "") if is_owner else ""
         fallback_cf = os.getenv("CF_CLEARANCE_COOKIE", "") if is_owner else ""
 
         raw_cid = str(doc.get("channel_id", "") or fallback_cid).strip()
+        raw_vk_cid = str(doc.get("voice_keeper_channel_id", "") or fallback_vk_cid).strip()
         updated_raw = doc.get("updated_at")
         updated_str = (
             updated_raw.isoformat()
             if isinstance(updated_raw, datetime)
             else str(updated_raw or "")
         )
+
+        alt_tok_dec = self._decrypt_optional(
+            doc.get("alt_token_enc"),
+            fallback_alt,
+            "alt_token_enc",
+        )
+        vk_tok_dec = self._decrypt_optional(
+            doc.get("voice_keeper_token_enc"),
+            fallback_vk_tok,
+            "voice_keeper_token_enc",
+        ) or alt_tok_dec
 
         return SiloConfig(
             user_id=str(doc.get("id") or doc.get("_id") or ""),
@@ -258,16 +280,18 @@ class SiloSyncClient:
                 fallback_tok,
                 "discord_token_enc",
             ),
-            alt_token=self._decrypt_optional(
-                doc.get("alt_token_enc"),
-                fallback_alt,
-                "alt_token_enc",
-            ),
+            alt_token=alt_tok_dec,
             cf_cookie=self._decrypt_optional(
                 doc.get("cf_cookie_enc"),
                 fallback_cf,
                 "cf_cookie_enc",
             ),
+            voice_keeper_enabled=bool(doc.get("voice_keeper_enabled", False)),
+            voice_keeper_channel_id=_extract_snowflake(raw_vk_cid),
+            voice_keeper_self_mute=bool(doc.get("voice_keeper_self_mute", True)),
+            voice_keeper_self_deaf=bool(doc.get("voice_keeper_self_deaf", False)),
+            voice_keeper_op20_enabled=bool(doc.get("voice_keeper_op20_enabled", True)),
+            voice_keeper_token=vk_tok_dec,
             game_playtime_enabled=bool(doc.get("game_playtime_enabled", False)),
             game_interval_minutes=max(5, min(120, int(doc.get("game_interval_minutes", 15) or 15))),
             game_batch_count=max(1, min(50, int(doc.get("game_batch_count", 1) or 1))),
@@ -338,7 +362,17 @@ class SiloSyncClient:
                         "counted_session_seconds": max(
                             0, int(safe_payload.get("counted_session_seconds", 0) or 0)
                         ),
-                        "alt_viewer_online": False,
+                        "alt_viewer_online": bool(
+                            safe_payload.get("voice_keeper_online")
+                            or safe_payload.get("alt_viewer_online", False)
+                        ),
+                        "voice_keeper_online": bool(safe_payload.get("voice_keeper_online", False)),
+                        "voice_keeper_watching_stream": bool(
+                            safe_payload.get("voice_keeper_watching_stream", False)
+                        ),
+                        "voice_keeper_user_tag": safe_payload.get("voice_keeper_user_tag"),
+                        "voice_keeper_channel_name": safe_payload.get("voice_keeper_channel_name"),
+                        "voice_keeper_error": safe_payload.get("voice_keeper_error"),
                         "game_active": bool(safe_payload.get("game_active", False)),
                         "current_presence": safe_payload.get("current_presence"),
                         "last_error": safe_payload.get("last_error"),
@@ -510,6 +544,8 @@ class SiloSyncClient:
             copied = dict(pl)
             if copied.get("last_error"):
                 copied["last_error"] = redact_secret(str(copied["last_error"]))
+            if copied.get("voice_keeper_error"):
+                copied["voice_keeper_error"] = redact_secret(str(copied["voice_keeper_error"]))
             safe_workers[uid] = copied
 
         api_ok = bool(self.sync_url and self.sync_secret)
@@ -544,7 +580,21 @@ class SiloSyncClient:
                             "counted_session_seconds": max(
                                 0, int(safe_payload.get("counted_session_seconds", 0) or 0)
                             ),
-                            "alt_viewer_online": False,
+                            "alt_viewer_online": bool(
+                                safe_payload.get("voice_keeper_online")
+                                or safe_payload.get("alt_viewer_online", False)
+                            ),
+                            "voice_keeper_online": bool(
+                                safe_payload.get("voice_keeper_online", False)
+                            ),
+                            "voice_keeper_watching_stream": bool(
+                                safe_payload.get("voice_keeper_watching_stream", False)
+                            ),
+                            "voice_keeper_user_tag": safe_payload.get("voice_keeper_user_tag"),
+                            "voice_keeper_channel_name": safe_payload.get(
+                                "voice_keeper_channel_name"
+                            ),
+                            "voice_keeper_error": safe_payload.get("voice_keeper_error"),
                             "game_active": bool(safe_payload.get("game_active", False)),
                             "current_presence": safe_payload.get("current_presence"),
                             "last_error": safe_payload.get("last_error"),

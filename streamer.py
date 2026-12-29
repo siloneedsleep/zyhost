@@ -753,6 +753,7 @@ class VoiceConnection:
         is_stream: bool = False,
         stream_key: str = "",
         channel_id: str = "",
+        is_viewer: bool = False,
     ) -> None:
         raw_ep = endpoint.strip()
         parsed = urllib.parse.urlsplit(raw_ep if "://" in raw_ep else f"wss://{raw_ep}")
@@ -769,6 +770,7 @@ class VoiceConnection:
         self.logger = logger
         self.label = label
         self.is_stream = is_stream
+        self.is_viewer = is_viewer
         self.stream_key = stream_key
         self.channel_id = channel_id
 
@@ -881,7 +883,8 @@ class VoiceConnection:
             if self.stream_key:
                 identify_d["stream_key"] = self.stream_key
             identify_d["video"] = True
-            identify_d["streams"] = [{"type": "screen", "rid": "100", "quality": 100}]
+            if not self.is_viewer:
+                identify_d["streams"] = [{"type": "screen", "rid": "100", "quality": 100}]
         self.ws.send(json.dumps({"op": 0, "d": identify_d}))
 
         msg = self._recv_op(2, timeout=10)
@@ -1251,6 +1254,7 @@ class SiloZoneWorker:
         self.channel_cache: dict[str, tuple[str, str]] = {}
         self.analytics_token = ""
         self.on_analytics_token: Any = None
+        self.on_stream_key_change: Any = None
         self.channel_members: set[str] = set()
         self.stream_viewer_ids: set[str] = set()
         self.counted_session_seconds = 0.0
@@ -1264,6 +1268,13 @@ class SiloZoneWorker:
         self._badges_fetching = False
 
         self._gw_thread: threading.Thread | None = None
+
+    def _notify_stream_key(self, key: str) -> None:
+        if callable(self.on_stream_key_change):
+            try:
+                self.on_stream_key_change(key)
+            except Exception:
+                pass
 
     def _call_vercel_proxy(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
         if not self._vercel_proxy_url or not self._sync_secret:
@@ -1735,6 +1746,7 @@ class SiloZoneWorker:
             self.voice_conn.close()
             self.voice_conn = None
         self.stream_key = ""
+        self._notify_stream_key("")
         self.stream_connected = False
         self.voice_connected = False
         self._voice_join_attempts = 0
@@ -2251,6 +2263,7 @@ class SiloZoneWorker:
                 self.stream_viewer_ids = {str(u) for u in viewer_ids if str(u) != self.user_id}
             if self.ws and not self.ws.closed and self.stream_key:
                 self.ws.send(json.dumps({"op": 22, "d": {"stream_key": self.stream_key, "paused": False}}))
+            self._notify_stream_key(self.stream_key)
             self.logger.live("stream", f"Go Live da bat! key={self.stream_key}")
 
         elif event_type == "STREAM_UPDATE":
@@ -2323,6 +2336,7 @@ class SiloZoneWorker:
 
         elif event_type == "STREAM_DELETE":
             self.stream_connected = False
+            self._notify_stream_key("")
             if self.stream_conn:
                 self.stream_conn.close()
                 self.stream_conn = None
