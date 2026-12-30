@@ -1247,6 +1247,7 @@ class SiloZoneWorker:
         self.ws: MiniWebSocket | None = None
         self.voice_conn: VoiceConnection | None = None
         self.stream_conn: VoiceConnection | None = None
+        self.watch_conn: VoiceConnection | None = None
 
         self.gateway_online = False
         self.gateway_session_id = ""
@@ -1263,10 +1264,15 @@ class SiloZoneWorker:
         self.channel_name = ""
         self.voice_session_id = ""
         self.voice_connected = False
+        self.voice_joined_at: str | None = None
 
         self.stream_key = ""
         self.rtc_server_id = ""
         self.stream_connected = False
+        self.watched_stream_key = ""
+        self._watch_rtc_server_id = ""
+        self.watching_stream = False
+        self._last_op20_attempt_at = 0.0
         self._stream_created_at = 0.0
         self._stream_connecting_at = 0.0
         self._stream_rtc_endpoint = ""
@@ -1287,12 +1293,15 @@ class SiloZoneWorker:
 
         # Cache toan bo voice_states theo guild_id -> {user_id: channel_id}
         self.guild_voice_states: dict[str, dict[str, str]] = {}
+        self.guild_voice_streaming: dict[str, dict[str, bool]] = {}
+        self.guild_names: dict[str, str] = {}
         # Cache channel_id -> (guild_id, channel_name) tu Gateway READY/GUILD_CREATE (tranh REST 429)
         self.channel_cache: dict[str, tuple[str, str]] = {}
         self.analytics_token = ""
         self.on_analytics_token: Any = None
         self.on_stream_key_change: Any = None
         self.channel_members: set[str] = set()
+        self.channel_streamers: set[str] = set()
         self.stream_viewer_ids: set[str] = set()
         self.counted_session_seconds = 0.0
         self._pending_delta_seconds = 0.0
@@ -1550,12 +1559,19 @@ class SiloZoneWorker:
         if not self.guild_id or not self.channel_id:
             return
         gmap = self.guild_voice_states.get(self.guild_id, {})
+        smap = self.guild_voice_streaming.get(self.guild_id, {})
         found = {
             uid
             for uid, cid in gmap.items()
             if cid == self.channel_id and uid and uid != self.user_id
         }
+        streamers = {
+            uid
+            for uid in found
+            if smap.get(uid)
+        }
         self.channel_members = found
+        self.channel_streamers = streamers
 
     def _ingest_guild_voice_states(self, guilds: list[dict[str, Any]]) -> None:
         for g in guilds:
@@ -1564,6 +1580,9 @@ class SiloZoneWorker:
             gid = str(g.get("id") or "")
             if not gid:
                 continue
+            gname = str(g.get("name") or (g.get("properties") or {}).get("name") or "").strip()
+            if gname:
+                self.guild_names[gid] = gname
             # Cache kenh thoai / san khau tu Gateway (khong can goi REST /channels -> tranh 429)
             channels = g.get("channels")
             if isinstance(channels, list):
@@ -1578,6 +1597,7 @@ class SiloZoneWorker:
             if not isinstance(vstates, list):
                 continue
             gmap = self.guild_voice_states.setdefault(gid, {})
+            smap = self.guild_voice_streaming.setdefault(gid, {})
             for vs in vstates:
                 if not isinstance(vs, dict):
                     continue
@@ -1587,8 +1607,10 @@ class SiloZoneWorker:
                     continue
                 if cid:
                     gmap[uid] = cid
+                    smap[uid] = bool(vs.get("self_stream"))
                 else:
                     gmap.pop(uid, None)
+                    smap.pop(uid, None)
         self._refresh_channel_members_from_cache()
 
     def get_viewer_count(self) -> int:
@@ -1680,8 +1702,24 @@ class SiloZoneWorker:
             "started_at": eff_started_iso,
             "end_at": eff_end_iso,
         }
+        avail_channels: list[dict[str, str]] = []
+        for cid_k, (gid_k, cname_k) in list(self.channel_cache.items())[:200]:
+            avail_channels.append(
+                {
+                    "guild_id": gid_k,
+                    "guild_name": self.guild_names.get(gid_k, f"Server {gid_k[-4:]}"),
+                    "channel_id": cid_k,
+                    "channel_name": cname_k,
+                }
+            )
         return {
             "is_online": online,
+            "voice_connected": bool(online and self.voice_connected),
+            "voice_joined_at": self.voice_joined_at if (online and self.voice_connected) else None,
+            "voice_guild_name": self.guild_names.get(self.guild_id) if self.guild_id else None,
+            "watching_stream": bool(online and self.watching_stream),
+            "watching_stream_key": self.watched_stream_key if (online and self.watching_stream) else None,
+            "available_voice_channels": avail_channels,
             "stream_active": bool(online and self.stream_connected),
             "viewers": self.get_viewer_count() if online else 0,
             "counted_session_seconds": int(self.counted_session_seconds),
@@ -1730,18 +1768,43 @@ class SiloZoneWorker:
                 self._presence_started_iso = datetime.now(timezone.utc).isoformat()
             self.send_presence_update()
 
-        # Hot-reload stream target / auto_stream
-        target_changed = (
-            old_cfg is None
-            or old_cfg.channel_id != new_cfg.channel_id
-            or old_cfg.auto_stream != new_cfg.auto_stream
-        )
-        if target_changed:
+        # Hot-reload Voice Camping / Go Live / Mute / Deafen / Camera / Auto Watch
+        should_be_in_vc = bool(new_cfg.channel_id and (new_cfg.voice_camping_enabled or new_cfg.auto_stream))
+        was_in_vc_cfg = bool(old_cfg and old_cfg.channel_id and (old_cfg.voice_camping_enabled or old_cfg.auto_stream))
+        channel_changed = old_cfg is None or old_cfg.channel_id != new_cfg.channel_id
+
+        if not should_be_in_vc:
+            if self.voice_connected or self.stream_connected or self.channel_id:
+                self._leave_stream_and_vc()
+        elif channel_changed or not was_in_vc_cfg or not self.voice_connected:
             self._voice_join_attempts = 0
             self._voice_next_retry_at = 0.0
             self._stream_op18_attempts = 0
             self._stream_op18_next_retry_at = 0.0
             self._sync_stream_state()
+        else:
+            # Dang o dung kenh thoai -> hot-reload khong roi phong
+            voice_flags_changed = old_cfg is not None and (
+                old_cfg.voice_self_mute != new_cfg.voice_self_mute
+                or old_cfg.voice_self_deaf != new_cfg.voice_self_deaf
+                or old_cfg.voice_self_video != new_cfg.voice_self_video
+            )
+            if voice_flags_changed:
+                self._send_voice_state_flags()
+
+            if old_cfg is not None and old_cfg.auto_stream != new_cfg.auto_stream:
+                if new_cfg.auto_stream:
+                    self._stream_op18_attempts = 0
+                    self._stream_op18_next_retry_at = 0.0
+                    self._start_go_live()
+                else:
+                    self._stop_go_live_only()
+
+            if old_cfg is None or old_cfg.auto_watch_stream != new_cfg.auto_watch_stream:
+                if new_cfg.auto_watch_stream:
+                    self._ensure_auto_watch(force=True)
+                else:
+                    self._stop_auto_watch(send_op19=True)
 
     def _lookup_channel(self, channel_id: str) -> tuple[bool, str, str]:
         if not channel_id or not channel_id.isdigit():
@@ -1783,12 +1846,126 @@ class SiloZoneWorker:
             self.channel_cache[channel_id] = (gid, name)
         return bool(gid), gid, name
 
+    def _should_be_in_voice(self, cfg: SiloConfig | None = None) -> bool:
+        c = cfg or self.config
+        return bool(c and c.channel_id and (c.voice_camping_enabled or c.auto_stream))
+
+    def _send_voice_state_flags(self) -> None:
+        if not self.ws or self.ws.closed or not self.guild_id or not self.channel_id:
+            return
+        cfg = self.config
+        try:
+            self.ws.send(
+                json.dumps(
+                    {
+                        "op": 4,
+                        "d": {
+                            "guild_id": self.guild_id,
+                            "channel_id": self.channel_id,
+                            "self_mute": bool(cfg.voice_self_mute) if cfg else False,
+                            "self_deaf": bool(cfg.voice_self_deaf) if cfg else False,
+                            "self_video": bool(cfg.voice_self_video) if cfg else False,
+                        },
+                    }
+                )
+            )
+        except Exception as exc:
+            self.logger.warn("voice", f"Loi cap nhat trang thai Mic/Loa/Cam: {exc}")
+
+    def _start_go_live(self) -> None:
+        if not self.ws or self.ws.closed or not self.voice_connected or not self.guild_id or not self.channel_id:
+            return
+        try:
+            self.ws.send(
+                json.dumps(
+                    {
+                        "op": 18,
+                        "d": {
+                            "type": "guild",
+                            "guild_id": self.guild_id,
+                            "channel_id": self.channel_id,
+                            "preferred_region": None,
+                        },
+                    }
+                )
+            )
+            self.logger.info("stream", "Da gui Opcode 18 STREAM_CREATE")
+        except Exception as exc:
+            self.logger.warn("stream", f"Loi gui Opcode 18: {exc}")
+
+    def _stop_go_live_only(self) -> None:
+        if self.ws and not self.ws.closed and self.stream_key:
+            try:
+                self.ws.send(json.dumps({"op": 19, "d": {"stream_key": self.stream_key}}))
+            except Exception:
+                pass
+        if self.stream_conn:
+            self.stream_conn.close()
+            self.stream_conn = None
+        self.stream_key = ""
+        self._notify_stream_key("")
+        self.stream_connected = False
+        self._stream_created_at = 0.0
+        self._stream_connecting_at = 0.0
+        self._stream_rtc_endpoint = ""
+        self._stream_rtc_token = ""
+        self.stream_viewer_ids.clear()
+        self.logger.info("stream", "Da tat Go Live (van giu ket noi kenh thoai)")
+
+    def _close_watch_conn(self) -> None:
+        if self.watch_conn:
+            try:
+                self.watch_conn.close()
+            except Exception:
+                pass
+            self.watch_conn = None
+
+    def _stop_auto_watch(self, *, send_op19: bool = True) -> None:
+        watched = self.watched_stream_key
+        if send_op19 and watched and self.ws and not self.ws.closed:
+            try:
+                self.ws.send(json.dumps({"op": 19, "d": {"stream_key": watched}}))
+            except Exception:
+                pass
+        self._close_watch_conn()
+        self.watched_stream_key = ""
+        self._watch_rtc_server_id = ""
+        self.watching_stream = False
+
+    def _ensure_auto_watch(self, *, force: bool = False) -> None:
+        cfg = self.config
+        if not cfg or not cfg.auto_watch_stream or not self.voice_connected or not self.ws or self.ws.closed:
+            return
+        if not self.guild_id or not self.channel_id:
+            return
+        candidates = sorted(u for u in self.channel_streamers if u and u != self.user_id)
+        if not candidates:
+            if self.watched_stream_key or self.watching_stream:
+                self._stop_auto_watch(send_op19=False)
+            return
+        target_uid = candidates[0]
+        target_key = f"guild:{self.guild_id}:{self.channel_id}:{target_uid}"
+        if self.watched_stream_key == target_key and self.watching_stream and not force:
+            return
+        now = time.time()
+        if not force and self.watched_stream_key == target_key and (now - self._last_op20_attempt_at) < 15.0:
+            return
+        if self.watched_stream_key and self.watched_stream_key != target_key:
+            self._stop_auto_watch(send_op19=True)
+        self.watched_stream_key = target_key
+        self._last_op20_attempt_at = now
+        try:
+            self.ws.send(json.dumps({"op": 20, "d": {"stream_key": target_key}}))
+            self.logger.info("xem-stream", f"Tu dong gui Opcode 20 STREAM_WATCH -> {target_key}")
+        except Exception as exc:
+            self.logger.warn("xem-stream", f"Loi gui Opcode 20: {exc}")
+
     def _sync_stream_state(self, *, force_reset: bool = False) -> None:
         cfg = self.config
         if not cfg or not self.ws or self.ws.closed or not self.gateway_online:
             return
 
-        if not cfg.auto_stream or not cfg.channel_id:
+        if not self._should_be_in_voice(cfg):
             self._leave_stream_and_vc()
             return
 
@@ -1812,6 +1989,7 @@ class SiloZoneWorker:
     def _join_voice_channel(self, *, force_reset: bool = False) -> None:
         if not self.ws or self.ws.closed or not self.guild_id or not self.channel_id:
             return
+        cfg = self.config
         try:
             self._rejoining_voice = True
             if force_reset:
@@ -1838,9 +2016,9 @@ class SiloZoneWorker:
                         "d": {
                             "guild_id": self.guild_id,
                             "channel_id": self.channel_id,
-                            "self_mute": False,
-                            "self_deaf": False,
-                            "self_video": False,
+                            "self_mute": bool(cfg.voice_self_mute) if cfg else False,
+                            "self_deaf": bool(cfg.voice_self_deaf) if cfg else False,
+                            "self_video": bool(cfg.voice_self_video) if cfg else False,
                         },
                     }
                 )
@@ -1850,6 +2028,7 @@ class SiloZoneWorker:
             self.logger.warn("voice", f"Loi gui lenh vao kenh thoai: {exc}")
 
     def _leave_stream_and_vc(self) -> None:
+        self._stop_auto_watch(send_op19=True)
         if self.ws and not self.ws.closed and self.stream_key:
             try:
                 self.ws.send(json.dumps({"op": 19, "d": {"stream_key": self.stream_key}}))
@@ -1887,6 +2066,7 @@ class SiloZoneWorker:
         self._stream_rtc_endpoint = ""
         self._stream_rtc_token = ""
         self.voice_connected = False
+        self.voice_joined_at = None
         self._voice_join_attempts = 0
         self._voice_next_retry_at = 0.0
         self._stream_op18_attempts = 0
@@ -1895,6 +2075,7 @@ class SiloZoneWorker:
         self.channel_id = ""
         self.channel_name = ""
         self.channel_members.clear()
+        self.channel_streamers.clear()
         self.stream_viewer_ids.clear()
 
     def _start_gateway_session(self) -> None:
@@ -2024,7 +2205,7 @@ class SiloZoneWorker:
                         self.gateway_online = True
                         self.logger.ok("gateway", "Khoi phuc phien thanh cong (RESUMED)")
                         self.send_presence_update()
-                        if self.config and self.config.auto_stream and self.config.channel_id:
+                        if self._should_be_in_voice(self.config):
                             self._sync_stream_state()
                     else:
                         self._handle_dispatch(t, d)
@@ -2158,11 +2339,25 @@ class SiloZoneWorker:
             self.logger.warn("stream", "Khong nhan duoc STREAM_SERVER_UPDATE — dat lai trang thai Go Live")
             self.stream_connected = False
 
+        if self.watch_conn:
+            watch_handshaking = (
+                not self.watch_conn.closed
+                and not self.watch_conn.running
+                and self._last_op20_attempt_at > 0
+                and (time.time() - self._last_op20_attempt_at) < 20.0
+            )
+            if self.watch_conn.closed or (not self.watch_conn.running and not watch_handshaking):
+                self._close_watch_conn()
+                self.watching_stream = False
+
+        if self.voice_connected and self.config.auto_watch_stream and not self.watching_stream:
+            self._ensure_auto_watch(force=False)
+
         if self.stream_connected and self.stream_key and self.ws and not self.ws.closed:
             v = self.get_viewer_count()
             state_txt = f"DANG LIVE ({v} nguoi trong phong)" if v > 0 else "TAM DUNG (0 nguoi trong phong)"
             self.logger.live("stream", f"{state_txt} · da tinh {_format_timer(self.counted_session_seconds)}")
-        elif self.config.auto_stream and self.config.channel_id and not self.voice_connected:
+        elif self._should_be_in_voice(self.config) and not self.voice_connected:
             now_ts = time.time()
             if now_ts < self._voice_next_retry_at:
                 return
@@ -2255,19 +2450,19 @@ class SiloZoneWorker:
             self._stream_op18_attempts = 0
             self._stream_op18_next_retry_at = 0.0
             self.send_presence_update()
-            if self.config and self.config.auto_stream and self.config.channel_id:
+            if self._should_be_in_voice(self.config):
                 self._sync_stream_state()
 
         elif event_type == "READY_SUPPLEMENTAL":
             self._ingest_guild_voice_states(d.get("guilds", []))
             if (
-                self.config
-                and self.config.auto_stream
-                and self.config.channel_id
+                self._should_be_in_voice(self.config)
                 and not self.voice_connected
                 and self.channel_id != self.config.channel_id
             ):
                 self._sync_stream_state()
+            elif self.voice_connected and self.config and self.config.auto_watch_stream:
+                self._ensure_auto_watch(force=False)
 
         elif event_type == "GUILD_CREATE":
             self._ingest_guild_voice_states([d])
@@ -2282,12 +2477,16 @@ class SiloZoneWorker:
             vs_uid = str(d.get("user_id") or "")
             vs_cid = str(d.get("channel_id") or "")
             vs_gid = str(d.get("guild_id") or "")
+            vs_streaming = bool(d.get("self_stream"))
             if vs_gid and vs_uid:
                 gmap = self.guild_voice_states.setdefault(vs_gid, {})
+                smap = self.guild_voice_streaming.setdefault(vs_gid, {})
                 if vs_cid:
                     gmap[vs_uid] = vs_cid
+                    smap[vs_uid] = vs_streaming
                 else:
                     gmap.pop(vs_uid, None)
+                    smap.pop(vs_uid, None)
             if vs_uid == self.user_id:
                 vs_session = str(d.get("session_id") or "")
                 if vs_session:
@@ -2340,8 +2539,21 @@ class SiloZoneWorker:
                 prev_count = self.get_viewer_count()
                 if vs_cid and vs_cid == self.channel_id:
                     self.channel_members.add(vs_uid)
+                    if vs_streaming and vs_uid != self.user_id:
+                        self.channel_streamers.add(vs_uid)
+                        if self.voice_connected and self.config and self.config.auto_watch_stream:
+                            self._ensure_auto_watch(force=False)
+                    else:
+                        self.channel_streamers.discard(vs_uid)
+                        if self.watched_stream_key.endswith(f":{vs_uid}"):
+                            self._stop_auto_watch(send_op19=False)
+                            self._ensure_auto_watch(force=False)
                 else:
                     self.channel_members.discard(vs_uid)
+                    self.channel_streamers.discard(vs_uid)
+                    if self.watched_stream_key.endswith(f":{vs_uid}"):
+                        self._stop_auto_watch(send_op19=False)
+                        self._ensure_auto_watch(force=False)
                 new_count = self.get_viewer_count()
                 if prev_count == 0 and new_count > 0:
                     self.logger.ok(
@@ -2379,32 +2591,40 @@ class SiloZoneWorker:
                 self.voice_conn.send_speaking(False)
                 self.voice_conn.start_silence_pump()
                 self.voice_connected = True
+                if not self.voice_joined_at:
+                    self.voice_joined_at = datetime.now(timezone.utc).isoformat()
                 self._voice_join_attempts = 0
                 self._voice_next_retry_at = 0.0
                 self.last_error = None
                 time.sleep(0.5)
-                if self.ws and not self.ws.closed:
-                    self.ws.send(
-                        json.dumps(
-                            {
-                                "op": 18,
-                                "d": {
-                                    "type": "guild",
-                                    "guild_id": self.guild_id,
-                                    "channel_id": self.channel_id,
-                                    "preferred_region": None,
-                                },
-                            }
-                        )
-                    )
-                    self.logger.info("stream", "Da gui Opcode 18 STREAM_CREATE")
+                if self.config and self.config.auto_stream:
+                    self._start_go_live()
+                if self.config and self.config.auto_watch_stream:
+                    self._ensure_auto_watch(force=True)
 
         elif event_type == "STREAM_CREATE":
             s_key = str(d.get("stream_key", ""))
+            rtc_sid = str(d.get("rtc_server_id", ""))
+            # Neu la stream cua nguoi khac dang duoc Auto Watch
+            if s_key and s_key == self.watched_stream_key:
+                if rtc_sid:
+                    self._watch_rtc_server_id = rtc_sid
+                return
             if self.user_id and s_key and not s_key.endswith(f":{self.user_id}"):
+                parts = s_key.split(":")
+                if (
+                    len(parts) >= 4
+                    and parts[0] == "guild"
+                    and parts[1] == self.guild_id
+                    and parts[2] == self.channel_id
+                    and parts[3] != self.user_id
+                ):
+                    self.channel_streamers.add(parts[3])
+                    if self.voice_connected and self.config and self.config.auto_watch_stream:
+                        self._ensure_auto_watch(force=False)
                 return
             self.stream_key = s_key
-            self.rtc_server_id = str(d.get("rtc_server_id", ""))
+            self.rtc_server_id = rtc_sid
             self.stream_connected = True
             self._stream_created_at = time.time()
             self._stream_recreate_attempts = 0
@@ -2432,6 +2652,42 @@ class SiloZoneWorker:
             s_key = str(d.get("stream_key") or self.stream_key)
             if not endpoint or not token:
                 return
+            # 1. Stream RTC viewer cho Auto Watch Stream (Opcode 20)
+            if s_key and s_key == self.watched_stream_key and (not self.user_id or not s_key.endswith(f":{self.user_id}")):
+                self._close_watch_conn()
+                watch_srv = self._watch_rtc_server_id or str(d.get("rtc_server_id") or d.get("guild_id") or self.guild_id)
+                wc = VoiceConnection(
+                    endpoint=endpoint,
+                    server_id=watch_srv,
+                    user_id=self.user_id,
+                    session_id=self.voice_session_id or self.gateway_session_id,
+                    token=token,
+                    logger=self.logger,
+                    label="xem-stream-rtc",
+                    is_stream=True,
+                    stream_key=s_key,
+                    channel_id=self.channel_id,
+                    is_viewer=True,
+                )
+                self.watch_conn = wc
+
+                def _connect_watch_rtc() -> None:
+                    try:
+                        if wc.closed or not wc.connect():
+                            return
+                        if wc is not self.watch_conn or wc.closed:
+                            wc.close()
+                            return
+                        wc.start_heartbeat()
+                        self.watching_stream = True
+                        self.logger.ok("xem-stream", f"Da ket noi xem stream tu dong (Op 20): {s_key}")
+                    except Exception as exc:
+                        if not wc.closed:
+                            self.logger.warn("xem-stream", f"Ket noi xem stream bi gian doan: {exc}")
+
+                threading.Thread(target=_connect_watch_rtc, daemon=True).start()
+                return
+
             if self.user_id and s_key and not s_key.endswith(f":{self.user_id}"):
                 return
             if (
@@ -2511,6 +2767,13 @@ class SiloZoneWorker:
 
         elif event_type == "STREAM_DELETE":
             del_key = str(d.get("stream_key", ""))
+            if del_key and del_key == self.watched_stream_key:
+                self._stop_auto_watch(send_op19=False)
+                parts = del_key.split(":")
+                if len(parts) >= 4:
+                    self.channel_streamers.discard(parts[3])
+                self._ensure_auto_watch(force=False)
+                return
             if self.stream_key and del_key and del_key != self.stream_key:
                 return
             if self.user_id and del_key and not del_key.endswith(f":{self.user_id}"):

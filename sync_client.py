@@ -37,6 +37,11 @@ class SiloConfig:
     config_version: int = 0
     channel_id: str = ""
     auto_stream: bool = True
+    voice_camping_enabled: bool = True
+    voice_self_mute: bool = False
+    voice_self_deaf: bool = False
+    voice_self_video: bool = False
+    auto_watch_stream: bool = True
     auto_stop_on_max_badge: bool = True
     alt_viewer_enabled: bool = False
     discord_token: str = ""
@@ -285,6 +290,13 @@ class SiloSyncClient:
             config_version=ver_val,
             channel_id=_extract_snowflake(raw_cid),
             auto_stream=bool(doc.get("auto_stream", True)),
+            voice_camping_enabled=bool(
+                doc.get("voice_camping_enabled", doc.get("auto_stream", True))
+            ),
+            voice_self_mute=bool(doc.get("voice_self_mute", False)),
+            voice_self_deaf=bool(doc.get("voice_self_deaf", False)),
+            voice_self_video=bool(doc.get("voice_self_video", False)),
+            auto_watch_stream=bool(doc.get("auto_watch_stream", True)),
             auto_stop_on_max_badge=bool(doc.get("auto_stop_on_max_badge", True)),
             alt_viewer_enabled=bool(doc.get("alt_viewer_enabled", False)),
             discord_token=main_tok_dec,
@@ -588,6 +600,10 @@ class SiloSyncClient:
                         set_fields: dict[str, Any] = {
                             "id": uid,
                             "is_online": bool(safe_payload.get("is_online", True)),
+                            "voice_connected": bool(safe_payload.get("voice_connected", False)),
+                            "voice_guild_name": safe_payload.get("voice_guild_name"),
+                            "watching_stream": bool(safe_payload.get("watching_stream", False)),
+                            "watching_stream_key": safe_payload.get("watching_stream_key"),
                             "stream_active": bool(safe_payload.get("stream_active", False)),
                             "viewers": max(0, int(safe_payload.get("viewers", 0) or 0)),
                             "counted_session_seconds": max(
@@ -614,6 +630,17 @@ class SiloSyncClient:
                             "last_game_error": safe_payload.get("last_game_error"),
                             "last_heartbeat_at": now,
                         }
+                        if safe_payload.get("voice_joined_at"):
+                            try:
+                                set_fields["voice_joined_at"] = datetime.fromisoformat(
+                                    str(safe_payload["voice_joined_at"]).replace("Z", "+00:00")
+                                )
+                            except Exception:
+                                pass
+                        elif safe_payload.get("voice_joined_at") is None:
+                            set_fields["voice_joined_at"] = None
+                        if isinstance(safe_payload.get("available_voice_channels"), list):
+                            set_fields["available_voice_channels"] = safe_payload["available_voice_channels"][:200]
                         if safe_payload.get("last_game_name"):
                             set_fields["last_game_name"] = str(safe_payload["last_game_name"])[:128]
                         if isinstance(safe_payload.get("profile_badges"), list) and safe_payload["profile_badges"]:
