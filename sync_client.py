@@ -268,12 +268,17 @@ class SiloSyncClient:
             doc.get("alt_token_enc"),
             fallback_alt,
             "alt_token_enc",
-        )
+        ).strip().strip('"').strip("'").strip()
         vk_tok_dec = self._decrypt_optional(
             doc.get("voice_keeper_token_enc"),
             fallback_vk_tok,
             "voice_keeper_token_enc",
-        ) or alt_tok_dec
+        ).strip().strip('"').strip("'").strip()
+        main_tok_dec = self._decrypt_optional(
+            doc.get("discord_token_enc"),
+            fallback_tok,
+            "discord_token_enc",
+        ).strip().strip('"').strip("'").strip()
 
         return SiloConfig(
             user_id=str(doc.get("id") or doc.get("_id") or ""),
@@ -282,11 +287,7 @@ class SiloSyncClient:
             auto_stream=bool(doc.get("auto_stream", True)),
             auto_stop_on_max_badge=bool(doc.get("auto_stop_on_max_badge", True)),
             alt_viewer_enabled=bool(doc.get("alt_viewer_enabled", False)),
-            discord_token=self._decrypt_optional(
-                doc.get("discord_token_enc"),
-                fallback_tok,
-                "discord_token_enc",
-            ),
+            discord_token=main_tok_dec,
             alt_token=alt_tok_dec,
             cf_cookie=self._decrypt_optional(
                 doc.get("cf_cookie_enc"),
