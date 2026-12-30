@@ -368,7 +368,7 @@ class GamePlaytimeEngine:
             }
 
         launch_props: dict[str, Any] = {
-            "client_track_timestamp": now_ms,
+            "client_track_timestamp": origin_ms,
             "client_heartbeat_session_id": self._hb_session_id,
             "event_sequence_number": self._next_seq(),
             "game": title.display_name,
@@ -464,7 +464,7 @@ class GamePlaytimeEngine:
             self.last_game_error = "Chua co Main Discord Token de gui gio choi game."
             return
         if not cfg.cf_cookie:
-            zone_path = "/moonys/silo-zone" if self.account_uid == "914831312295165982" else "/moonys/playground"
+            zone_path = "/moonys/silo-zone" if self.user_id == "914831312295165982" else "/moonys/playground"
             self.last_game_error = f"Thieu cf_clearance Cookie — hay dien Cookie trong muc Xac thuc tren {zone_path}."
             self.logger.warn("game", self.last_game_error)
             return
@@ -554,39 +554,44 @@ class GamePlaytimeEngine:
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
-            self._wake_event.wait(timeout=5.0)
-            self._wake_event.clear()
-            if self._stop_event.is_set():
-                break
+            try:
+                self._wake_event.wait(timeout=5.0)
+                self._wake_event.clear()
+                if self._stop_event.is_set():
+                    break
 
-            with self._lock:
-                cfg = self.config
-                processed_nonce = self.last_processed_claim_nonce
-
-            if cfg is None:
-                continue
-
-            # 1. Uu tien xu ly lenh gui nhanh 1-click tu web
-            if (
-                processed_nonce is not None
-                and cfg.game_claim_nonce > processed_nonce
-                and self._auth_blocked_version != cfg.config_version
-            ):
                 with self._lock:
-                    self.last_processed_claim_nonce = cfg.game_claim_nonce
-                self._run_batch(cfg, cfg.game_claim_count, cfg.game_claim_hours, reason="gui-nhanh")
-                continue
+                    cfg = self.config
+                    processed_nonce = self.last_processed_claim_nonce
 
-            # 2. Tu dong cay dinh ky 24/7
-            if cfg.game_playtime_enabled and self._auth_blocked_version != cfg.config_version:
-                now = time.time()
-                if self._next_auto_run_ts <= 0:
-                    self._next_auto_run_ts = now + 5.0
-                if now >= self._next_auto_run_ts:
-                    self._next_auto_run_ts = now + max(5, cfg.game_interval_minutes) * 60.0
-                    self._run_batch(
-                        cfg,
-                        cfg.game_batch_count,
-                        cfg.game_hours_per_game,
-                        reason=f"tu-dong/{cfg.game_interval_minutes}p",
-                    )
+                if cfg is None:
+                    continue
+
+                # 1. Uu tien xu ly lenh gui nhanh 1-click tu web
+                if (
+                    processed_nonce is not None
+                    and cfg.game_claim_nonce > processed_nonce
+                    and self._auth_blocked_version != cfg.config_version
+                ):
+                    with self._lock:
+                        self.last_processed_claim_nonce = cfg.game_claim_nonce
+                    self._run_batch(cfg, cfg.game_claim_count, cfg.game_claim_hours, reason="gui-nhanh")
+                    continue
+
+                # 2. Tu dong cay dinh ky 24/7
+                if cfg.game_playtime_enabled and self._auth_blocked_version != cfg.config_version:
+                    now = time.time()
+                    if self._next_auto_run_ts <= 0:
+                        self._next_auto_run_ts = now + 5.0
+                    if now >= self._next_auto_run_ts:
+                        self._next_auto_run_ts = now + max(5, cfg.game_interval_minutes) * 60.0
+                        self._run_batch(
+                            cfg,
+                            cfg.game_batch_count,
+                            cfg.game_hours_per_game,
+                            reason=f"tu-dong/{cfg.game_interval_minutes}p",
+                        )
+            except Exception as exc:
+                self.last_game_error = f"Loi noi bo engine game: {exc}"
+                self.logger.err("game", self.last_game_error)
+                time.sleep(10.0)

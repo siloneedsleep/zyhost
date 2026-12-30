@@ -876,7 +876,7 @@ class VoiceConnection:
             "user_id": self.user_id,
             "session_id": self.session_id,
             "token": self.token,
-            "max_dave_protocol_version": 1,
+            "max_dave_protocol_version": 1 if HAS_DAVE else 0,
         }
         if self.voice_version >= 9 and self.channel_id:
             identify_d["channel_id"] = self.channel_id
@@ -991,6 +991,11 @@ class VoiceConnection:
             self.label,
             f"San sang v{self.voice_version} (mode={self.encryption_mode}, dave={self.dave_protocol_version})",
         )
+        if "aes256_gcm" not in self.encryption_mode:
+            self.logger.warn(
+                self.label,
+                f"Mode ma hoa {self.encryption_mode} khong phai aes256_gcm — goi RTP media co the bi Discord bo qua!",
+            )
         if HAS_DAVE:
             self._init_dave()
         self.running = True
@@ -1059,11 +1064,19 @@ class VoiceConnection:
             if str(self.user_id):
                 self.connected_users.add(str(self.user_id))
             last_hb = time.time()
+            last_udp_ka = time.time()
             while self.running and self.ws and not self.ws.closed:
                 now = time.time()
                 if now - last_hb >= self.heartbeat_interval:
                     self._send_heartbeat()
                     last_hb = now
+                if self.is_viewer and self.udp_sock and self.voice_ip and self.voice_port and (now - last_udp_ka >= 15.0):
+                    try:
+                        # Giu NAT pinhole UDP cho Stream RTC viewer
+                        self.udp_sock.sendto(b"\x00\x00\x00\x00", (self.voice_ip, self.voice_port))
+                    except Exception:
+                        pass
+                    last_udp_ka = now
                 try:
                     msg = self.ws.recv(timeout=1.0)
                     if not msg:
