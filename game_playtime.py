@@ -181,7 +181,7 @@ class GamePlaytimeEngine:
             self._pending_game_hours = 0.0
             self._pending_games_claimed = 0
             enabled = bool(self.config and self.config.game_playtime_enabled)
-            has_creds = bool(self.config and self.config.discord_token and self.config.cf_cookie)
+            has_creds = bool(self.config and self.config.discord_token)
             active = bool(is_online and enabled and has_creds and self._auth_blocked_version == -1)
             out: dict[str, Any] = {
                 "game_active": active,
@@ -432,29 +432,48 @@ class GamePlaytimeEngine:
 
         envelope = {"token": analytics_token, "events": list(events)}
         body = json.dumps(envelope).encode("utf-8")
+        norm_cookie = _normalize_cookie_header(cookie)
+        headers = {
+            "accept": "*/*",
+            "accept-language": "en-US",
+            "authorization": token,
+            "content-type": "application/json",
+            "origin": "https://discord.com",
+            "referer": "https://discord.com/channels/@me",
+            "user-agent": USER_AGENT,
+            "x-debug-options": "bugReporterEnabled",
+            "x-discord-locale": "en-US",
+            "x-discord-timezone": "UTC",
+            "x-super-properties": self._super_props_b64,
+        }
+        if norm_cookie:
+            headers["cookie"] = norm_cookie
         req = urllib.request.Request(
             TELEMETRY_INGEST_URL,
             data=body,
             method="POST",
-            headers={
-                "accept": "*/*",
-                "accept-language": "en-US",
-                "authorization": token,
-                "content-type": "application/json",
-                "cookie": _normalize_cookie_header(cookie),
-                "origin": "https://discord.com",
-                "referer": "https://discord.com/channels/@me",
-                "user-agent": USER_AGENT,
-                "x-debug-options": "bugReporterEnabled",
-                "x-discord-locale": "en-US",
-                "x-discord-timezone": "UTC",
-                "x-super-properties": self._super_props_b64,
-            },
+            headers=headers,
         )
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 return resp.status
         except urllib.error.HTTPError as err:
+            if err.code == 403 and norm_cookie:
+                # Thu gui lai khong kem cookie neu cf_clearance bi lech IP / het han
+                retry_headers = {k: v for k, v in headers.items() if k != "cookie"}
+                try:
+                    req2 = urllib.request.Request(
+                        TELEMETRY_INGEST_URL,
+                        data=body,
+                        method="POST",
+                        headers=retry_headers,
+                    )
+                    with urllib.request.urlopen(req2, timeout=15) as resp2:
+                        return resp2.status
+                except urllib.error.HTTPError as err2:
+                    return err2.code
+                except Exception:
+                    return err.code
             return err.code
         except Exception:
             return 0
@@ -462,11 +481,6 @@ class GamePlaytimeEngine:
     def _run_batch(self, cfg: SiloConfig, count: int, hours_per_game: float, reason: str) -> None:
         if not cfg.discord_token:
             self.last_game_error = "Chua co Main Discord Token de gui gio choi game."
-            return
-        if not cfg.cf_cookie:
-            zone_path = "/moonys/silo-zone" if self.user_id == "914831312295165982" else "/moonys/playground"
-            self.last_game_error = f"Thieu cf_clearance Cookie — hay dien Cookie trong muc Xac thuc tren {zone_path}."
-            self.logger.warn("game", self.last_game_error)
             return
 
         try:

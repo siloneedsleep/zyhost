@@ -21,7 +21,6 @@ from game_playtime import GamePlaytimeEngine
 from logger import ConsoleLogger
 from streamer import HAS_DAVE, SiloZoneWorker, resolve_ffmpeg_binary
 from sync_client import SILO_DEFAULT_OWNER_ID, SiloConfig, SiloSyncClient
-from voice_keeper import VoiceKeeperWorker
 
 
 @dataclass
@@ -29,7 +28,6 @@ class _UserSlot:
     user_id: str
     worker: SiloZoneWorker
     game_engine: GamePlaytimeEngine
-    voice_keeper: VoiceKeeperWorker
     last_config_version: int = -1
     last_stream_allowed: bool = True
 
@@ -84,11 +82,9 @@ def main() -> int:
         slot = slots.pop(uid)
         logger.info("pool", f"Dung worker cho user {uid} ({reason})")
         slot.game_engine.stop()
-        slot.voice_keeper.shutdown()
         slot.worker.shutdown()
         pl = slot.worker.build_status_payload(is_online_override=False)
         pl.update(slot.game_engine.build_status_fields(is_online=False))
-        pl.update(slot.voice_keeper.build_status_fields(is_online_override=False))
         return pl
 
     last_sync_ts = 0.0
@@ -105,10 +101,7 @@ def main() -> int:
                 workers_payload: dict[str, dict[str, Any]] = {}
                 for uid, slot in list(slots.items()):
                     pl = slot.worker.build_status_payload()
-                    vk_fields = slot.voice_keeper.build_status_fields()
-                    pl["is_online"] = bool(pl["is_online"] or slot.voice_keeper.is_gateway_online())
                     pl.update(slot.game_engine.build_status_fields(is_online=pl["is_online"]))
-                    pl.update(vk_fields)
                     workers_payload[uid] = pl
 
                 cfg_map, hours_map, mode = sync_client.sync_heartbeat_multi(workers_payload)
@@ -141,11 +134,7 @@ def main() -> int:
 
                     for uid in ordered_uids:
                         cfg = cfg_map[uid]
-                        has_any_work = bool(
-                            cfg.discord_token
-                            or (cfg.voice_keeper_enabled and cfg.voice_keeper_token)
-                        )
-                        if not has_any_work:
+                        if not cfg.discord_token:
                             if uid in slots:
                                 cleared_payloads[uid] = _stop_slot(uid, "chua cau hinh token")
                             continue
@@ -161,19 +150,12 @@ def main() -> int:
                         if slot is None:
                             worker = SiloZoneWorker(logger, video_path=video_path, account_uid=uid)
                             game_engine = GamePlaytimeEngine(logger, user_id=uid)
-                            voice_keeper = VoiceKeeperWorker(
-                                logger,
-                                account_uid=uid,
-                                channel_cache_provider=worker.channel_cache,
-                            )
                             worker.on_analytics_token = game_engine.set_gateway_analytics_token
-                            worker.on_stream_key_change = voice_keeper.set_external_stream_key
                             game_engine.start()
                             slot = _UserSlot(
                                 user_id=uid,
                                 worker=worker,
                                 game_engine=game_engine,
-                                voice_keeper=voice_keeper,
                             )
                             slots[uid] = slot
                             logger.ok(
@@ -194,13 +176,12 @@ def main() -> int:
                                 )
                             logger.info(
                                 "cau-hinh",
-                                f"[{uid}] Ap dung v{cfg.config_version} (stream={effective_cfg.auto_stream}, voice_keeper={effective_cfg.voice_keeper_enabled}, op20={effective_cfg.voice_keeper_op20_enabled}, game={effective_cfg.game_playtime_enabled}, presence={effective_cfg.presence_enabled})",
+                                f"[{uid}] Ap dung v{cfg.config_version} (stream={effective_cfg.auto_stream}, game={effective_cfg.game_playtime_enabled}, presence={effective_cfg.presence_enabled})",
                             )
                             slot.last_config_version = cfg.config_version
                             slot.last_stream_allowed = stream_allowed
                             slot.worker.apply_config(effective_cfg)
                             slot.game_engine.apply_config(effective_cfg)
-                            slot.voice_keeper.apply_config(effective_cfg)
 
                     if cleared_payloads:
                         try:
