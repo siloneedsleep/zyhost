@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import threading
 import time
@@ -245,8 +244,8 @@ class QrAuthManager:
                 elif op == "nonce_proof":
                     enc_nonce = str(msg.get("encrypted_nonce") or "")
                     plain_nonce = _decrypt_oaep(private_key, enc_nonce)
-                    digest = hashlib.sha256(plain_nonce).digest()
-                    proof = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+                    # Remote Auth v2: gui thang plain_nonce dang base64url (khong bam SHA-256)
+                    proof = base64.urlsafe_b64encode(plain_nonce).decode("ascii").rstrip("=")
                     ws.send(json.dumps({"op": "nonce_proof", "nonce": proof}))
                 elif op == "pending_remote_init":
                     fp = str(msg.get("fingerprint") or "").strip()
