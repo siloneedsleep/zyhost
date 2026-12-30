@@ -36,22 +36,65 @@ def _decrypt_oaep(private_key: rsa.RSAPrivateKey, b64_ciphertext: str) -> bytes:
     )
 
 
+def _fetch_discord_fingerprint(super_props_b64: str) -> str:
+    try:
+        req = urllib.request.Request(
+            "https://discord.com/api/v9/experiments",
+            method="GET",
+            headers={
+                "accept": "*/*",
+                "accept-language": "vi-VN,vi;q=0.9,en-US;q=0.8",
+                "origin": "https://discord.com",
+                "referer": "https://discord.com/login",
+                "user-agent": USER_AGENT,
+                "x-super-properties": super_props_b64,
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return str(data.get("fingerprint") or "").strip()
+    except Exception:
+        return ""
+
+
 def _exchange_ticket_for_encrypted_token(ticket: str, super_props_b64: str) -> str:
     body = json.dumps({"ticket": ticket}).encode("utf-8")
+    headers = {
+        "accept": "*/*",
+        "accept-language": "vi-VN,vi;q=0.9,en-US;q=0.8",
+        "content-type": "application/json",
+        "origin": "https://discord.com",
+        "referer": "https://discord.com/login",
+        "user-agent": USER_AGENT,
+        "x-discord-locale": "vi",
+        "x-discord-timezone": "Asia/Ho_Chi_Minh",
+        "x-super-properties": super_props_b64,
+    }
+    fp = _fetch_discord_fingerprint(super_props_b64)
+    if fp:
+        headers["x-fingerprint"] = fp
     req = urllib.request.Request(
         REMOTE_AUTH_LOGIN_URL,
         data=body,
         method="POST",
-        headers={
-            "content-type": "application/json",
-            "origin": "https://discord.com",
-            "referer": "https://discord.com/login",
-            "user-agent": USER_AGENT,
-            "x-super-properties": super_props_b64,
-        },
+        headers=headers,
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw_err = ""
+        try:
+            raw_err = exc.read().decode("utf-8", errors="replace")
+            err_json = json.loads(raw_err)
+        except Exception:
+            err_json = {}
+        if isinstance(err_json, dict) and (err_json.get("captcha_key") or err_json.get("captcha_sitekey")):
+            raise RuntimeError(
+                "Discord yeu cau xac minh Captcha voi IP VPS nay — hay dung nut 'Dan Token' de dang nhap nhanh!"
+            ) from exc
+        detail = err_json.get("message") if isinstance(err_json, dict) and err_json.get("message") else raw_err[:160]
+        raise RuntimeError(f"HTTP {exc.code}: {detail or exc.reason}") from exc
     enc = str(data.get("encrypted_token") or "").strip()
     if not enc:
         raise RuntimeError("Discord khong tra ve encrypted_token tu ticket QR.")
