@@ -29,6 +29,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from crypto_utils import redact_secret
 from logger import ConsoleLogger
+from presence_engine import AutoPresenceEngine
 from sync_client import SiloConfig
 
 try:
@@ -1266,6 +1267,10 @@ class SiloZoneWorker:
         self._presence_started_ms = int(time.time() * 1000)
         self._presence_started_iso = datetime.now(timezone.utc).isoformat()
         self._external_asset_cache: dict[tuple[str, str], str] = {}
+        self.presence_engine = AutoPresenceEngine()
+        self._active_rich_slot: dict[str, Any] | None = None
+        self._active_status_slot: dict[str, Any] | None = None
+        self._active_online_status: str = "online"
 
         # Cache toan bo voice_states theo guild_id -> {user_id: channel_id}
         self.guild_voice_states: dict[str, dict[str, str]] = {}
@@ -1403,6 +1408,22 @@ class SiloZoneWorker:
         if not cfg:
             return {"status": "online", "since": 0, "activities": [], "afk": False}
 
+        # Uu tien AutoPresence Engine (2-track Rich Presence + Custom Status, 5 che do)
+        if isinstance(cfg.presence_engine, dict):
+            _, rich_slot, status_slot, online_status = self.presence_engine.evaluate()
+            self._active_rich_slot = rich_slot
+            self._active_status_slot = status_slot
+            self._active_online_status = online_status
+            return self.presence_engine.build_gateway_payload(
+                rich_slot=rich_slot,
+                status_slot=status_slot,
+                online_status=online_status,
+                resolve_image=lambda raw, app_id: self._resolve_external_image(
+                    raw, app_id, self.active_token
+                ),
+                fallback_app_id=cfg.presence_application_id,
+            )
+
         status = cfg.presence_status if cfg.presence_status in ("online", "idle", "dnd", "invisible") else "online"
         if not cfg.presence_enabled:
             return {"status": status, "since": 0, "activities": [], "afk": False}
@@ -1462,10 +1483,55 @@ class SiloZoneWorker:
         presence_payload = self.build_gateway_presence(self.config)
         try:
             self.ws.send(json.dumps({"op": 3, "d": presence_payload}))
-            name_log = self.config.presence_name if (self.config and self.config.presence_enabled) else "tat"
+            if self._active_rich_slot:
+                name_log = str(
+                    self._active_rich_slot.get("config_name")
+                    or self._active_rich_slot.get("name")
+                    or "RPC"
+                )
+            elif self._active_status_slot:
+                name_log = str(
+                    self._active_status_slot.get("text")
+                    or self._active_status_slot.get("config_name")
+                    or "Status"
+                )
+            else:
+                name_log = self.config.presence_name if (self.config and self.config.presence_enabled) else "tat"
             self.logger.ok("presence", f"Da gui Opcode 3 ({presence_payload['status']} · {name_log})")
         except Exception as exc:
             self.logger.warn("presence", f"Khong the gui Opcode 3: {exc}")
+
+    def _tick_presence(self) -> None:
+        cfg = self.config
+        if not cfg or not isinstance(cfg.presence_engine, dict):
+            return
+        if not self.ws or self.ws.closed or not self.gateway_online:
+            return
+        changed, rich_slot, status_slot, online_status = self.presence_engine.evaluate()
+        if not changed:
+            return
+        self._active_rich_slot = rich_slot
+        self._active_status_slot = status_slot
+        self._active_online_status = online_status
+        payload = self.presence_engine.build_gateway_payload(
+            rich_slot=rich_slot,
+            status_slot=status_slot,
+            online_status=online_status,
+            resolve_image=lambda raw, app_id: self._resolve_external_image(
+                raw, app_id, self.active_token
+            ),
+            fallback_app_id=cfg.presence_application_id,
+        )
+        try:
+            self.ws.send(json.dumps({"op": 3, "d": payload}))
+            label = (
+                str(rich_slot.get("config_name") or rich_slot.get("name"))
+                if rich_slot
+                else (str(status_slot.get("config_name")) if status_slot else "tat")
+            )
+            self.logger.ok("presence", f"AutoPresence chuyen -> {online_status} · {label}")
+        except Exception as exc:
+            self.logger.warn("presence", f"Khong the gui Opcode 3 AutoPresence: {exc}")
 
     def _refresh_channel_members_from_cache(self) -> None:
         if not self.guild_id or not self.channel_id:
@@ -1530,6 +1596,7 @@ class SiloZoneWorker:
             with self._lock:
                 self.counted_session_seconds += dt
                 self._pending_delta_seconds += dt
+        self._tick_presence()
 
     def drain_delta_seconds(self) -> float:
         with self._lock:
@@ -1540,25 +1607,57 @@ class SiloZoneWorker:
     def build_status_payload(self, is_online_override: bool | None = None) -> dict[str, Any]:
         cfg = self.config
         online = self.gateway_online if is_online_override is None else is_online_override
-        eff_start_ms = self._effective_presence_start_ms(cfg) if online else None
-        eff_started_iso = (
-            datetime.fromtimestamp(eff_start_ms / 1000.0, tz=timezone.utc).isoformat()
-            if eff_start_ms is not None
-            else None
-        )
+        eng = cfg.presence_engine if (cfg and isinstance(cfg.presence_engine, dict)) else None
+        rich = self._active_rich_slot if eng else None
+        st_slot = self._active_status_slot if eng else None
+
+        if eng and rich and online:
+            ts_mode = str(rich.get("timestamp_mode") or "elapsed")
+            eff_started_iso = (
+                datetime.fromtimestamp(
+                    self.presence_engine.active_rich_started_ms / 1000.0, tz=timezone.utc
+                ).isoformat()
+                if ts_mode != "none"
+                else None
+            )
+            eff_end_iso = (
+                datetime.fromtimestamp(
+                    self.presence_engine.active_rich_end_ms / 1000.0, tz=timezone.utc
+                ).isoformat()
+                if ts_mode == "countdown" and self.presence_engine.active_rich_end_ms
+                else None
+            )
+        else:
+            eff_start_ms = self._effective_presence_start_ms(cfg) if online else None
+            eff_started_iso = (
+                datetime.fromtimestamp(eff_start_ms / 1000.0, tz=timezone.utc).isoformat()
+                if eff_start_ms is not None
+                else None
+            )
+            eff_end_iso = None
+
         snap = {
-            "presence_enabled": cfg.presence_enabled if cfg else True,
-            "presence_status": cfg.presence_status if cfg else "online",
-            "presence_type": cfg.presence_type if cfg else 0,
-            "presence_name": cfg.presence_name if cfg else "Moonys Hub",
-            "presence_details": cfg.presence_details if cfg else "",
-            "presence_state": cfg.presence_state if cfg else "",
-            "presence_large_image": cfg.presence_large_image if cfg else "",
-            "presence_small_image": cfg.presence_small_image if cfg else "",
-            "presence_application_id": cfg.presence_application_id if cfg else "",
-            "presence_stream_url": cfg.presence_stream_url if cfg else "",
+            "presence_enabled": bool(rich) if eng else (cfg.presence_enabled if cfg else True),
+            "presence_status": self._active_online_status if eng else (cfg.presence_status if cfg else "online"),
+            "presence_type": int(rich.get("activity_type") or 0) if rich else (cfg.presence_type if cfg else 0),
+            "presence_name": str(rich.get("name") or "Moonys Hub") if rich else (cfg.presence_name if cfg else "Moonys Hub"),
+            "presence_details": str(rich.get("details") or "") if rich else (cfg.presence_details if cfg else ""),
+            "presence_state": str(rich.get("state") or "") if rich else (cfg.presence_state if cfg else ""),
+            "presence_large_image": str(rich.get("large_image") or "") if rich else (cfg.presence_large_image if cfg else ""),
+            "presence_small_image": str(rich.get("small_image") or "") if rich else (cfg.presence_small_image if cfg else ""),
+            "presence_application_id": str(rich.get("application_id") or "") if rich else (cfg.presence_application_id if cfg else ""),
+            "presence_stream_url": str(rich.get("stream_url") or "") if rich else (cfg.presence_stream_url if cfg else ""),
             "presence_start_offset_seconds": cfg.presence_start_offset_seconds if cfg else 0,
-            "presence_buttons": cfg.presence_buttons if cfg else [],
+            "presence_buttons": (rich.get("buttons") if isinstance(rich.get("buttons"), list) else []) if rich else (cfg.presence_buttons if cfg else []),
+            "active_rich_mode": str(eng.get("rich_mode") or "off") if eng else None,
+            "active_rich_slot_name": str(rich.get("config_name") or "") if rich else None,
+            "active_status_text": str(st_slot.get("text") or "") if st_slot else None,
+            "active_status_emoji": str(st_slot.get("emoji") or "") if st_slot else None,
+            "large_text": str(rich.get("large_text") or "") if rich else None,
+            "small_text": str(rich.get("small_text") or "") if rich else None,
+            "party_size": int(rich.get("party_size") or 0) if rich else None,
+            "party_max": int(rich.get("party_max") or 0) if rich else None,
+            "platform": str(rich.get("platform") or "") if rich else None,
             "user_id": self.user_id or None,
             "user_tag": self.user_tag or None,
             "display_name": self.display_name or None,
@@ -1566,6 +1665,7 @@ class SiloZoneWorker:
             "channel_id": self.channel_id or (cfg.channel_id if cfg else None),
             "channel_name": self.channel_name or None,
             "started_at": eff_started_iso,
+            "end_at": eff_end_iso,
         }
         return {
             "is_online": online,
@@ -1582,6 +1682,8 @@ class SiloZoneWorker:
     def apply_config(self, new_cfg: SiloConfig) -> None:
         old_cfg = self.config
         self.config = new_cfg
+        if old_cfg is None or old_cfg.presence_signature() != new_cfg.presence_signature():
+            self.presence_engine.configure(new_cfg.presence_engine)
 
         token_changed = new_cfg.discord_token != self.active_token
         if token_changed:

@@ -68,12 +68,18 @@ class SiloConfig:
     presence_stream_url: str = ""
     presence_start_offset_seconds: int = 0
     presence_buttons: list[dict[str, str]] = field(default_factory=list)
+    presence_engine: dict[str, Any] | None = None
     updated_at: str = ""
 
     def presence_signature(self) -> tuple[Any, ...]:
         btns = tuple(
             (str(b.get("label", "")).strip(), str(b.get("url", "")).strip())
             for b in self.presence_buttons[:2]
+        )
+        eng_json = (
+            json.dumps(self.presence_engine, sort_keys=True, separators=(",", ":"))
+            if isinstance(self.presence_engine, dict)
+            else ""
         )
         return (
             self.presence_enabled,
@@ -88,6 +94,7 @@ class SiloConfig:
             self.presence_stream_url,
             self.presence_start_offset_seconds,
             btns,
+            eng_json,
         )
 
 
@@ -323,6 +330,11 @@ class SiloSyncClient:
                 min(315_360_000, int(doc.get("presence_start_offset_seconds", 0) or 0)),
             ),
             presence_buttons=buttons,
+            presence_engine=(
+                doc.get("presence_engine")
+                if isinstance(doc.get("presence_engine"), dict)
+                else None
+            ),
             updated_at=updated_str,
         )
 
