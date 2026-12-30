@@ -8,7 +8,7 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -19,8 +19,9 @@ load_dotenv(ROOT / ".env", override=False)
 
 from game_playtime import GamePlaytimeEngine
 from logger import ConsoleLogger
+from qr_auth import QrAuthManager
 from streamer import HAS_DAVE, SiloZoneWorker, resolve_ffmpeg_binary
-from sync_client import SILO_DEFAULT_OWNER_ID, SiloConfig, SiloSyncClient
+from sync_client import SILO_DEFAULT_OWNER_ID, SiloConfig, SiloSyncClient, SubAccountConfig
 
 
 @dataclass
@@ -28,6 +29,10 @@ class _UserSlot:
     user_id: str
     worker: SiloZoneWorker
     game_engine: GamePlaytimeEngine
+    sub_workers: dict[int, SiloZoneWorker] = field(default_factory=dict)
+    sub_cfgs: dict[int, SubAccountConfig] = field(default_factory=dict)
+    last_main_vc_cid: str = ""
+    last_main_stream_key: str = ""
     last_config_version: int = -1
     last_stream_allowed: bool = True
 
@@ -64,6 +69,60 @@ def main() -> int:
 
     stop_event = threading.Event()
     slots: dict[str, _UserSlot] = {}
+    qr_auth = QrAuthManager(sync_client, logger)
+    qr_auth.start()
+
+    def _build_sub_silo_config(
+        sub: SubAccountConfig,
+        main_worker: SiloZoneWorker,
+        cfg_version: int,
+    ) -> SiloConfig:
+        effective_cid = sub.channel_id
+        effective_camp = sub.voice_camping_enabled
+        if sub.follow_main_vc:
+            if main_worker.voice_connected and main_worker.channel_id:
+                effective_cid = main_worker.channel_id
+                effective_camp = True
+            elif not effective_cid:
+                effective_camp = False
+        return SiloConfig(
+            user_id=f"sub-{sub.slot}",
+            config_version=cfg_version,
+            channel_id=effective_cid,
+            auto_stream=sub.auto_stream,
+            voice_camping_enabled=effective_camp,
+            voice_self_mute=sub.voice_self_mute,
+            voice_self_deaf=sub.voice_self_deaf,
+            voice_self_video=sub.voice_self_video,
+            auto_watch_stream=sub.auto_watch_stream,
+            discord_token=sub.token,
+            presence_enabled=False,
+        )
+
+    def _sync_sub_workers(slot: _UserSlot, cfg_version: int) -> None:
+        for s_idx, sub_cfg in list(slot.sub_cfgs.items()):
+            if not sub_cfg.token:
+                old_sw = slot.sub_workers.pop(s_idx, None)
+                if old_sw:
+                    old_sw.shutdown()
+                continue
+            sw = slot.sub_workers.get(s_idx)
+            if sw is None:
+                sw = SiloZoneWorker(
+                    logger,
+                    video_path=video_path,
+                    account_uid=f"{slot.user_id}:sub{s_idx}",
+                    is_sub_account=True,
+                )
+                slot.sub_workers[s_idx] = sw
+            sub_silo_cfg = _build_sub_silo_config(sub_cfg, slot.worker, cfg_version)
+            sw.apply_config(sub_silo_cfg)
+            if sub_cfg.follow_main_vc and slot.worker.stream_key:
+                sw.notify_external_stream_key(slot.worker.stream_key)
+        for s_idx in list(slot.sub_workers.keys()):
+            if s_idx not in slot.sub_cfgs:
+                old_sw = slot.sub_workers.pop(s_idx)
+                old_sw.shutdown()
 
     def _handle_signal(signum: int, _frame: object) -> None:
         if stop_event.is_set():
@@ -82,9 +141,15 @@ def main() -> int:
         slot = slots.pop(uid)
         logger.info("pool", f"Dung worker cho user {uid} ({reason})")
         slot.game_engine.stop()
+        sub_statuses: list[dict[str, Any]] = []
+        for s_idx, sw in list(slot.sub_workers.items()):
+            sw.shutdown()
+            sub_statuses.append(sw.build_sub_status_payload(s_idx, is_online_override=False))
+        slot.sub_workers.clear()
         slot.worker.shutdown()
         pl = slot.worker.build_status_payload(is_online_override=False)
         pl.update(slot.game_engine.build_status_fields(is_online=False))
+        pl["sub_statuses"] = sub_statuses
         return pl
 
     last_sync_ts = 0.0
@@ -94,6 +159,14 @@ def main() -> int:
         while not stop_event.is_set():
             for slot in list(slots.values()):
                 slot.worker.tick_timer()
+                # Tu dong dong bo Voice Camping #1 -> Acc phu (follow_main_vc + auto_watch_stream)
+                cur_vc_cid = slot.worker.channel_id if slot.worker.voice_connected else ""
+                cur_skey = slot.worker.stream_key if slot.worker.stream_connected else ""
+                if cur_vc_cid != slot.last_main_vc_cid or cur_skey != slot.last_main_stream_key:
+                    slot.last_main_vc_cid = cur_vc_cid
+                    slot.last_main_stream_key = cur_skey
+                    if slot.sub_cfgs:
+                        _sync_sub_workers(slot, max(1, slot.last_config_version))
 
             now = time.time()
             if now - last_sync_ts >= sync_interval or not first_sync_done:
@@ -102,6 +175,10 @@ def main() -> int:
                 for uid, slot in list(slots.items()):
                     pl = slot.worker.build_status_payload()
                     pl.update(slot.game_engine.build_status_fields(is_online=pl["is_online"]))
+                    pl["sub_statuses"] = [
+                        sw.build_sub_status_payload(s_idx)
+                        for s_idx, sw in sorted(slot.sub_workers.items())
+                    ]
                     workers_payload[uid] = pl
 
                 cfg_map, hours_map, mode = sync_client.sync_heartbeat_multi(workers_payload)
@@ -182,6 +259,8 @@ def main() -> int:
                             slot.last_stream_allowed = stream_allowed
                             slot.worker.apply_config(effective_cfg)
                             slot.game_engine.apply_config(effective_cfg)
+                            slot.sub_cfgs = {s.slot: s for s in cfg.sub_accounts}
+                            _sync_sub_workers(slot, cfg.config_version)
 
                     if cleared_payloads:
                         try:
@@ -194,6 +273,7 @@ def main() -> int:
 
             time.sleep(1.0)
     finally:
+        qr_auth.stop()
         final_workers: dict[str, dict[str, Any]] = {}
         for uid in list(slots.keys()):
             final_workers[uid] = _stop_slot(uid, "tat container")

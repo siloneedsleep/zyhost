@@ -1223,10 +1223,17 @@ class VoiceConnection:
 class SiloZoneWorker:
     """Engine duy nhat: 1 ket noi Gateway cho ca AutoBadge Go Live lan Custom Presence (Op 3)."""
 
-    def __init__(self, logger: ConsoleLogger, video_path: str, account_uid: str = "") -> None:
+    def __init__(
+        self,
+        logger: ConsoleLogger,
+        video_path: str,
+        account_uid: str = "",
+        is_sub_account: bool = False,
+    ) -> None:
         self.logger = logger
         self.video_path = video_path
         self.account_uid = str(account_uid or "").strip()
+        self.is_sub_account = is_sub_account
         self.super_props, self.props_dict = build_super_props()
 
         raw_sync_url = os.getenv("MOONYS_SYNC_URL", "").strip()
@@ -1427,6 +1434,8 @@ class SiloZoneWorker:
         return max(1000, self._presence_started_ms - offset * 1000)
 
     def build_gateway_presence(self, cfg: SiloConfig | None) -> dict[str, Any]:
+        if self.is_sub_account:
+            return {"status": "online", "since": 0, "activities": [], "afk": False}
         if not cfg:
             return {"status": "online", "since": 0, "activities": [], "afk": False}
 
@@ -2229,6 +2238,8 @@ class SiloZoneWorker:
             time.sleep(0.25)
 
     def _maybe_refresh_profile_badges(self) -> None:
+        if self.is_sub_account:
+            return
         now = time.time()
         if self._badges_fetching or not self.user_id or not self.active_token:
             return
@@ -2824,6 +2835,54 @@ class SiloZoneWorker:
                             pass
 
                 threading.Thread(target=_recreate, daemon=True).start()
+
+    def notify_external_stream_key(self, stream_key: str) -> None:
+        """Nhan stream_key tu Voice Camping #1 de acc phu tu dong xem ngay lap tuc."""
+        if not stream_key:
+            return
+        parts = stream_key.split(":")
+        if (
+            len(parts) >= 4
+            and parts[0] == "guild"
+            and parts[1] == self.guild_id
+            and parts[2] == self.channel_id
+            and parts[3] != self.user_id
+        ):
+            self.channel_streamers.add(parts[3])
+            if self.voice_connected and self.config and self.config.auto_watch_stream:
+                self._ensure_auto_watch(force=False)
+
+    def build_sub_status_payload(self, slot: int, is_online_override: bool | None = None) -> dict[str, Any]:
+        online = self.gateway_online if is_online_override is None else is_online_override
+        avail_channels: list[dict[str, str]] = []
+        for cid_k, (gid_k, cname_k) in list(self.channel_cache.items())[:200]:
+            avail_channels.append(
+                {
+                    "guild_id": gid_k,
+                    "guild_name": self.guild_names.get(gid_k, f"Server {gid_k[-4:]}"),
+                    "channel_id": cid_k,
+                    "channel_name": cname_k,
+                }
+            )
+        return {
+            "slot": slot,
+            "is_online": online,
+            "voice_connected": bool(online and self.voice_connected),
+            "voice_joined_at": self.voice_joined_at if (online and self.voice_connected) else None,
+            "voice_guild_name": self.guild_names.get(self.guild_id) if self.guild_id else None,
+            "channel_id": self.channel_id or (self.config.channel_id if self.config else ""),
+            "channel_name": self.channel_name or None,
+            "stream_active": bool(online and self.stream_connected),
+            "watching_stream": bool(online and self.watching_stream),
+            "watching_stream_key": self.watched_stream_key if (online and self.watching_stream) else None,
+            "viewers": self.get_viewer_count() if online else 0,
+            "user_id": self.user_id or None,
+            "user_tag": self.user_tag or None,
+            "display_name": self.display_name or None,
+            "avatar_url": self.avatar_url,
+            "last_error": self.last_error,
+            "available_voice_channels": avail_channels,
+        }
 
     def shutdown(self) -> None:
         self.stop_event.set()

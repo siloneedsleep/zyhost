@@ -32,6 +32,20 @@ SILO_DEFAULT_OWNER_ID = os.getenv("SILO_OWNER_USER_ID", "914831312295165982").st
 
 
 @dataclass
+class SubAccountConfig:
+    slot: int = 0
+    token: str = ""
+    channel_id: str = ""
+    voice_camping_enabled: bool = True
+    follow_main_vc: bool = True
+    auto_stream: bool = False
+    voice_self_mute: bool = True
+    voice_self_deaf: bool = False
+    voice_self_video: bool = False
+    auto_watch_stream: bool = True
+
+
+@dataclass
 class SiloConfig:
     user_id: str = ""
     config_version: int = 0
@@ -42,6 +56,7 @@ class SiloConfig:
     voice_self_deaf: bool = False
     voice_self_video: bool = False
     auto_watch_stream: bool = True
+    sub_accounts: list[SubAccountConfig] = field(default_factory=list)
     auto_stop_on_max_badge: bool = True
     alt_viewer_enabled: bool = False
     discord_token: str = ""
@@ -285,6 +300,36 @@ class SiloSyncClient:
             "discord_token_enc",
         ).strip().strip('"').strip("'").strip()
 
+        parsed_subs: list[SubAccountConfig] = []
+        raw_subs = doc.get("sub_accounts")
+        if isinstance(raw_subs, list):
+            for idx in (0, 1):
+                found = next(
+                    (s for s in raw_subs if isinstance(s, dict) and int(s.get("slot", -1)) == idx),
+                    None,
+                )
+                if not found:
+                    continue
+                sub_tok = self._decrypt_optional(
+                    found.get("token_enc"),
+                    "",
+                    f"sub_accounts[{idx}].token_enc",
+                ).strip().strip('"').strip("'").strip()
+                parsed_subs.append(
+                    SubAccountConfig(
+                        slot=idx,
+                        token=sub_tok,
+                        channel_id=_extract_snowflake(str(found.get("channel_id") or "")),
+                        voice_camping_enabled=bool(found.get("voice_camping_enabled", True)),
+                        follow_main_vc=bool(found.get("follow_main_vc", True)),
+                        auto_stream=bool(found.get("auto_stream", False)),
+                        voice_self_mute=bool(found.get("voice_self_mute", True)),
+                        voice_self_deaf=bool(found.get("voice_self_deaf", False)),
+                        voice_self_video=bool(found.get("voice_self_video", False)),
+                        auto_watch_stream=bool(found.get("auto_watch_stream", True)),
+                    )
+                )
+
         return SiloConfig(
             user_id=str(doc.get("id") or doc.get("_id") or ""),
             config_version=ver_val,
@@ -297,6 +342,7 @@ class SiloSyncClient:
             voice_self_deaf=bool(doc.get("voice_self_deaf", False)),
             voice_self_video=bool(doc.get("voice_self_video", False)),
             auto_watch_stream=bool(doc.get("auto_watch_stream", True)),
+            sub_accounts=parsed_subs,
             auto_stop_on_max_badge=bool(doc.get("auto_stop_on_max_badge", True)),
             alt_viewer_enabled=bool(doc.get("alt_viewer_enabled", False)),
             discord_token=main_tok_dec,
@@ -641,6 +687,8 @@ class SiloSyncClient:
                             set_fields["voice_joined_at"] = None
                         if isinstance(safe_payload.get("available_voice_channels"), list):
                             set_fields["available_voice_channels"] = safe_payload["available_voice_channels"][:200]
+                        if isinstance(safe_payload.get("sub_statuses"), list):
+                            set_fields["sub_statuses"] = safe_payload["sub_statuses"][:2]
                         if safe_payload.get("last_game_name"):
                             set_fields["last_game_name"] = str(safe_payload["last_game_name"])[:128]
                         if isinstance(safe_payload.get("profile_badges"), list) and safe_payload["profile_badges"]:
