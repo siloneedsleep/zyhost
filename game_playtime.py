@@ -29,7 +29,7 @@ TELEMETRY_INGEST_URL = "https://discord.com/api/v9/science"
 DISCORD_CATALOG_URL = "https://cdn.discordapp.com/detectables/games.json"
 
 DISPATCH_BATCH_LIMIT = 50
-NETWORK_COOLDOWN_SEC = 0.6
+NETWORK_COOLDOWN_SEC = 0.3
 ANALYTICS_TOKEN_MAX_AGE = 12 * 3600
 CATALOG_CACHE_PATH = Path(tempfile.gettempdir()) / "silo_discord_games_catalog.json"
 CATALOG_CACHE_TTL_SEC = 24 * 3600
@@ -531,7 +531,17 @@ class GamePlaytimeEngine:
                     self._fp_cursor = (self._fp_cursor + 1) % len(fps)
                 events.extend(self._build_session_events(title, duration_ms, fp))
 
-            status_code = self._post_batch(cfg.discord_token, cfg.cf_cookie, analytics_token, events)
+            status_code = 0
+            for attempt in range(3):
+                status_code = self._post_batch(cfg.discord_token, cfg.cf_cookie, analytics_token, events)
+                if status_code == 429 and attempt < 2:
+                    wait_s = 12.0 * (attempt + 1)
+                    self.logger.warn("game", f"HTTP 429 tai chunk {idx // DISPATCH_BATCH_LIMIT + 1} — cho {int(wait_s)}s roi gui tiep...")
+                    if self._stop_event.wait(timeout=wait_s):
+                        break
+                    continue
+                break
+
             if status_code == 204:
                 accepted += len(chunk)
                 last_title_name = chunk[-1].display_name
@@ -596,9 +606,9 @@ class GamePlaytimeEngine:
                 if cfg.game_playtime_enabled and self._auth_blocked_version != cfg.config_version:
                     now = time.time()
                     if self._next_auto_run_ts <= 0:
-                        self._next_auto_run_ts = now + 5.0
+                        self._next_auto_run_ts = now + 3.0
                     if now >= self._next_auto_run_ts:
-                        self._next_auto_run_ts = now + max(5, cfg.game_interval_minutes) * 60.0
+                        self._next_auto_run_ts = now + max(1, cfg.game_interval_minutes) * 60.0
                         self._run_batch(
                             cfg,
                             cfg.game_batch_count,

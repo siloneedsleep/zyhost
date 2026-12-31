@@ -359,9 +359,9 @@ class SiloSyncClient:
             voice_keeper_op20_enabled=bool(doc.get("voice_keeper_op20_enabled", True)),
             voice_keeper_token=vk_tok_dec,
             game_playtime_enabled=bool(doc.get("game_playtime_enabled", False)),
-            game_interval_minutes=max(5, min(120, int(doc.get("game_interval_minutes", 15) or 15))),
-            game_batch_count=max(1, min(50, int(doc.get("game_batch_count", 1) or 1))),
-            game_hours_per_game=max(0.25, min(24.0, float(doc.get("game_hours_per_game", 1.0) or 1.0))),
+            game_interval_minutes=max(1, min(120, int(doc.get("game_interval_minutes", 15) or 15))),
+            game_batch_count=max(1, min(250, int(doc.get("game_batch_count", 1) or 1))),
+            game_hours_per_game=max(0.25, min(48.0, float(doc.get("game_hours_per_game", 1.0) or 1.0))),
             game_fingerprints=[
                 ln.strip()
                 for ln in self._decrypt_optional(
@@ -372,8 +372,8 @@ class SiloSyncClient:
                 if ln.strip()
             ],
             game_claim_nonce=max(0, int(doc.get("game_claim_nonce", 0) or 0)),
-            game_claim_count=max(1, min(200, int(doc.get("game_claim_count", 5) or 5))),
-            game_claim_hours=max(0.25, min(24.0, float(doc.get("game_claim_hours", 1.0) or 1.0))),
+            game_claim_count=max(1, min(500, int(doc.get("game_claim_count", 5) or 5))),
+            game_claim_hours=max(0.25, min(48.0, float(doc.get("game_claim_hours", 1.0) or 1.0))),
             presence_enabled=bool(doc.get("presence_enabled", True)),
             presence_status=status_val,
             presence_type=type_val,

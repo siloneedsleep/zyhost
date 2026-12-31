@@ -2151,7 +2151,7 @@ class SiloZoneWorker:
                     self.ws.send(json.dumps({"op": 1, "d": self.sequence}))
                     last_hb = now
 
-                if now - last_watchdog >= 15.0:
+                if now - last_watchdog >= 8.0:
                     last_watchdog = now
                     self._watchdog_check()
 
@@ -2341,6 +2341,14 @@ class SiloZoneWorker:
                 self.stream_connected = False
                 self._stream_rtc_endpoint = ""
                 self._stream_rtc_token = ""
+            elif (
+                self.stream_conn.running
+                and self.stream_conn._media_pump is not None
+                and not self.stream_conn._media_pump.running
+                and os.path.exists(self.video_path)
+            ):
+                self.logger.warn("ffmpeg", "Phat hien FFmpeg dung dot ngot — tu dong khoi dong lai luong video!")
+                self.stream_conn.start_media_stream(self.video_path)
         if (
             self.stream_connected
             and self.stream_conn is None
@@ -2805,7 +2813,7 @@ class SiloZoneWorker:
                 and not self.stop_event.is_set()
             ):
                 self._stream_recreate_attempts += 1
-                delay = min(30, 4 * self._stream_recreate_attempts)
+                delay = min(20, 2 * self._stream_recreate_attempts)
                 self.logger.warn("stream", f"Stream bi dong — tao lai Go Live sau {delay}s...")
 
                 def _recreate() -> None:
