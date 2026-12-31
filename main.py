@@ -106,6 +106,12 @@ def main() -> int:
                 if old_sw:
                     old_sw.shutdown()
                 continue
+            if slot.worker.active_token and sub_cfg.token == slot.worker.active_token:
+                old_sw = slot.sub_workers.pop(s_idx, None)
+                if old_sw:
+                    old_sw.shutdown()
+                logger.warn("pool", f"Acc phu #{s_idx + 1} trung token voi acc chinh — bo qua de tranh da session.")
+                continue
             sw = slot.sub_workers.get(s_idx)
             if sw is None:
                 sw = SiloZoneWorker(
@@ -113,6 +119,7 @@ def main() -> int:
                     video_path=video_path,
                     account_uid=f"{slot.user_id}:sub{s_idx}",
                     is_sub_account=True,
+                    shared_channel_cache=slot.worker.channel_cache,
                 )
                 slot.sub_workers[s_idx] = sw
             sub_silo_cfg = _build_sub_silo_config(sub_cfg, slot.worker, cfg_version)

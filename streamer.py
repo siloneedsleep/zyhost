@@ -45,13 +45,12 @@ PROPERTIES_URL = "https://cordapi.dolfi.es/api/v2/properties/windows"
 GATEWAY_URL = "gateway.discord.gg"
 
 CLIENT_VERSION = "1.0.9253"
-CLIENT_BUILD_NUMBER = 594031
+CLIENT_BUILD_NUMBER = 382405
 NATIVE_BUILD_NUMBER = 88414
-OS_VERSION = "10.0.26200"
+OS_VERSION = "10"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) discord/1.0.9253 Chrome/148.0.7778.280 "
-    "Electron/42.7.1 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 )
 
 OPUS_SILENCE = b"\xf8\xff\xfe"
@@ -67,41 +66,29 @@ def _env_int(name: str, default: int, min_val: int, max_val: int) -> int:
 def _local_props() -> dict[str, Any]:
     return {
         "os": "Windows",
-        "browser": "Discord Client",
-        "release_channel": "stable",
-        "client_version": CLIENT_VERSION,
-        "os_version": OS_VERSION,
-        "os_arch": "x64",
-        "app_arch": "x64",
+        "browser": "Chrome",
+        "device": "",
         "system_locale": "vi",
         "has_client_mods": False,
         "browser_user_agent": USER_AGENT,
-        "browser_version": "42.7.1",
-        "os_sdk_version": "26200",
+        "browser_version": "134.0.0.0",
+        "os_version": OS_VERSION,
+        "referrer": "",
+        "referring_domain": "",
+        "referrer_current": "",
+        "referring_domain_current": "",
+        "release_channel": "stable",
         "client_build_number": CLIENT_BUILD_NUMBER,
-        "native_build_number": NATIVE_BUILD_NUMBER,
         "client_event_source": None,
-        "client_app_state": "focused",
     }
 
 
 def build_super_props() -> tuple[str, dict[str, Any]]:
-    hb = str(uuid.uuid4())
-    sig = str(uuid.uuid4())
-    try:
-        req = urllib.request.Request(
-            PROPERTIES_URL,
-            method="POST",
-            data=b"{}",
-            headers={"content-type": "application/json", "user-agent": USER_AGENT},
-        )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            props = json.loads(resp.read().decode("utf-8"))["properties"]
-    except Exception:
-        props = _local_props()
+    """Mac dinh thiet bi dang nhap token la PC (Chrome tren Windows) de tranh Discord da session."""
+    props = _local_props()
     props["client_launch_id"] = str(uuid.uuid4())
-    props["launch_signature"] = sig
-    props["client_heartbeat_session_id"] = hb
+    props["launch_signature"] = str(uuid.uuid4())
+    props["client_heartbeat_session_id"] = str(uuid.uuid4())
     raw = json.dumps(props, separators=(",", ":")).encode("utf-8")
     return base64.b64encode(raw).decode("ascii"), props
 
@@ -1229,11 +1216,13 @@ class SiloZoneWorker:
         video_path: str,
         account_uid: str = "",
         is_sub_account: bool = False,
+        shared_channel_cache: dict[str, tuple[str, str]] | None = None,
     ) -> None:
         self.logger = logger
         self.video_path = video_path
         self.account_uid = str(account_uid or "").strip()
         self.is_sub_account = is_sub_account
+        self._shared_channel_cache = shared_channel_cache
         self.super_props, self.props_dict = build_super_props()
 
         raw_sync_url = os.getenv("MOONYS_SYNC_URL", "").strip()
@@ -1821,6 +1810,14 @@ class SiloZoneWorker:
         cached = self.channel_cache.get(channel_id)
         if cached:
             return True, cached[0], cached[1]
+        if self._shared_channel_cache is not None:
+            shared = self._shared_channel_cache.get(channel_id)
+            if shared:
+                self.channel_cache[channel_id] = shared
+                return True, shared[0], shared[1]
+        # Tuyet doi KHONG goi REST API bang token acc phu tu IP VPS de tranh Discord khoa/reset token!
+        if self.is_sub_account:
+            return False, "", ""
         if self._vercel_proxy_url and self._sync_secret:
             proxy_res = self._call_vercel_proxy(
                 {
@@ -2120,15 +2117,19 @@ class SiloZoneWorker:
                     "op": 2,
                     "d": {
                         "token": self.active_token,
-                        "capabilities": 16381,
+                        "capabilities": 30717,
                         "properties": self.props_dict,
                         "presence": self.build_gateway_presence(self.config),
+                        "compress": False,
+                        "client_state": {"guild_versions": {}},
                     },
                 }
             )
         )
 
     def _gateway_loop(self) -> None:
+        if self.is_sub_account:
+            self._sleep_interruptible(random.uniform(2.0, 4.0))
         backoff = 5
         last_hb = time.time()
         last_watchdog = time.time()
@@ -2470,6 +2471,8 @@ class SiloZoneWorker:
             self._stream_op18_next_retry_at = 0.0
             self.send_presence_update()
             if self._should_be_in_voice(self.config):
+                if self.is_sub_account:
+                    self._sleep_interruptible(random.uniform(1.5, 2.5))
                 self._sync_stream_state()
 
         elif event_type == "READY_SUPPLEMENTAL":
